@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<title>ProbePlan · CI lab</title>
+<link rel="stylesheet" href="lab.css">
+<script src="probeplan.js" defer></script>
+<script src="shardshift.js" defer></script>
+<script src="lab.js" defer></script>
+</head>
+<body>
+<header><div class="bar"><a class="home" href="#schedule">ProbePlan <span>/ CI lab</span></a>
+<nav aria-label="Tools"><a href="#schedule" id="schedule-link">ShardShift</a><a href="#triage" id="triage-link">ProbePlan</a></nav>
+<a class="source" href="https://github.com/39-Null/probeplan-lab">Source ↗</a></div></header>
+<main>
+<section class="intro">
+<p class="label" id="category"></p>
+<h1 id="headline"></h1>
+<p id="context"></p></section>
+<div class="workspace">
+<section class="pane editor">
+<div class="heading"><h2>Input <span>JSON</span></h2><button type="button" id="reset">Reset example</button></div>
+<label for="input" id="spec"></label>
+<textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="100000"></textarea>
+<div class="actions"><button class="primary" id="run">Calculate</button><span>Ctrl + Enter</span></div>
+<p class="small">Runs locally. Nothing you enter is sent to a server. Only use synthetic or sanitized input.</p>
+</section>
+<section class="pane result" aria-live="polite" aria-atomic="false">
+<div class="heading"><h2>Result</h2><span id="badge"></span></div>
+<p id="error" hidden role="alert"></p>
+<div id="view">
+<div class="summary"><div><div id="metric"></div><div class="secondary" id="measure"></div></div>
+<div class="savings"><strong id="saving"></strong><div class="secondary" id="basis"></div></div></div>
+<div id="observations" hidden>
+<div class="heading"><h3>Observed outcomes</h3><button id="clear">Clear</button></div>
+<div id="buttons"></div>
+<div id="next"></div>
+</div>
+<div id="table"></div>
+<details id="notes"><summary>Why this plan?</summary><div id="why"></div></details>
+<details id="json"><summary id="json-title">Machine output</summary><pre id="output"></pre></details>
+<div class="actions"><button type="button" id="export">Save JSON</button><span id="download-label"></span></div>
+</div>
+</section>
+</div>
+<section class="help"><h2>Run offline</h2><code id="command"></code><p id="limits"></p></section>
+</main>
+<footer><span>DeltaWeave · MIT</span><span>Node.js 18+ · No dependencies</span></footer>
+</body></html>

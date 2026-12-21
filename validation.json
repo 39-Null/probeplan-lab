@@ -1,0 +1,23 @@
+{
+  "demo": {
+    "cases": 6,
+    "fixedMs": 230,
+    "meanMs": 194.16666666666666,
+    "worstMs": 230
+  },
+  "stats": {
+    "inputs": 221,
+    "exactOracles": 201,
+    "trajectories": 1408,
+    "totalFixedCost": 1602984,
+    "totalObservedCost": 999482,
+    "encounters": {
+      "match": 979,
+      "ambiguous": 429
+    },
+    "branches": 4104,
+    "skipped": 839
+  },
+  "bytes": 14030,
+  "scope": "Offline synthetic histories. Input costs in milliseconds. No live benchmark or official score."
+}
