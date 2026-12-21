@@ -143,6 +143,15 @@ function loadPage(hash=''){
     assert.equal(output().triage.status,status);
     ready('triage');
   }
+  async function guardedSave(expected){
+    $('guard-save').click();assert.equal(downloads.length,1);
+    const {name,blob}=downloads.pop();
+    assert.equal(name,'guard-session.json');
+    const {readings,...result}=expected;
+    assert.deepEqual(JSON.parse(await blob.text()),{history:data(),readings,result});
+    while(timers.length)timers.shift()();
+    assert.equal(blobs.size,0);stats.downloads++;
+  }
   async function save(mode){
     if(mode==='probeplan'){
       const enabled=output().signatures.length<=10;
@@ -175,6 +184,7 @@ function loadPage(hash=''){
   function bad(text){
     edit(text);
     assert.equal($('badge').textContent,'Edited');
+    $('guard-save').click();assert.equal(downloads.length,0);
     $('tree-save').click();assert.equal(downloads.length,0);
     assert($('view').hidden);
     $('export').click();
@@ -187,7 +197,7 @@ function loadPage(hash=''){
     assert.equal(downloads.length,0);
     assert.equal($('badge').textContent,'Check input');
   }
-  return {$,ready,data,output,edit,pick,calculate,bad,save};
+  return {$,ready,data,output,edit,pick,calculate,bad,guardedSave,save};
 }
 
 // This valid history previously exhausted the UI's 10k budget while
@@ -200,7 +210,7 @@ function hardHistory(){
 }
 
 async function main(){
-  const { $,ready,data,output,edit,pick,calculate,bad,save }=loadPage();
+  const { $,ready,data,output,edit,pick,calculate,bad,guardedSave,save }=loadPage();
   ready('schedule');
   const sample=data();
   await save('shardshift');
@@ -230,6 +240,33 @@ async function main(){
   pick('PFP','ambiguous');
   pick('FPF','unknown');
   assert.match($('next').textContent,/Unseen pattern/);
+  function guarded(){
+    const api=require('./probeplan.js');
+    const strategy=api.oneErrorPlanner(data());
+    assert(!$('guard').hidden);
+    assert.match($('guard-state').textContent,/510 ms/);
+    $('guard-copy').click();
+    assert.equal($('guard-log').children.length,3);
+    $('guard-reset').click();
+    assert.equal($('guard-log').children.length,0);
+    $('guard-fail').click();$('guard-undo').click();
+    assert.equal($('guard-log').children.length,0);
+    // Simulate a spurious first failure on the healthy case.
+    let path='F';
+    $('guard-fail').click();
+    while(strategy.follow(path).next){
+      assert($('guard-state').textContent.includes(strategy.follow(path).next.probe));
+      $('guard-pass').click();path+='P';
+    }
+    assert($('guard-pass').disabled&&$('guard-fail').disabled);
+    assert.match($('guard-state').textContent,/healthy .*conflicts with reading 1/);
+    assert.equal($('guard-log').children.length,path.length);
+    const replay=cli('probeplan',data(),['--guard='+path]);
+    assert.deepEqual(replay,strategy.follow(path));
+    assert.equal(output().triage.partial,'FPF');
+    return replay;
+  }
+  await guardedSave(guarded());
   pick('F??','match');
   await save('probeplan');
   $('clear').click();assert.equal(output().triage.partial,'???');
@@ -263,6 +300,7 @@ async function main(){
 
   edit(JSON.stringify(hardHistory()));
   $('run').click();ready('triage');
+  assert($('guard').hidden);
   const hard=output();
   assert(hard.explored>10000 && hard.optimal);
   assert.equal(hard.costMs,6);

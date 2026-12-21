@@ -41,7 +41,7 @@ function requireInput(ok, message) {
 function labels(seq,kind,limit) {
   requireInput(Array.isArray(seq) && seq.length>=1 && seq.length<=limit,
     kind+' must be a non-empty array of at most '+limit+' names');
-  requireInput(seq.every(s=>typeof s==='string' && s.trim()===s && s.length>0 &&
+  requireInput(Array.from(seq).every(s=>typeof s==='string' && s.trim()===s && s.length>0 &&
     s.length<=100 && !/[\x00-\x1f\x7f-\x9f]/.test(s)), 'Bad '+kind+' name');
   requireInput(new Set(seq).size===seq.length, 'Duplicate '+kind+' name');
 }
@@ -52,7 +52,7 @@ function normalize(data) {
   const known=new Set(data.cases);
   const tests=data.probes.map((t,index)=>{
     requireInput(Number.isSafeInteger(t.ms) && t.ms>0 && t.ms<=1e9,'Invalid cost for '+t.name);
-    requireInput(Array.isArray(t.fails) && t.fails.every(s=>known.has(s)) &&
+    requireInput(Array.isArray(t.fails) && Array.from(t.fails).every(s=>known.has(s)) &&
       new Set(t.fails).size===t.fails.length,'Unknown or repeated case in '+t.name);
     const fails=new Set(t.fails);
     return {name:t.name, ms:t.ms, index, outcomes:data.cases.map(s=>fails.has(s))};
@@ -368,6 +368,98 @@ function auditPolicy(data,answer) {
   return true;
 }
 
+// Compile a policy that can correct one unreliable reading. A historical
+// fingerprint must be complete; the fault itself cannot change mid-session.
+function oneErrorPlanner(data) {
+  const {names,tests}=normalize(data);
+  const groups=new Map();
+  names.forEach((name,i)=>{
+    const key=tests.map(t=>Number(t.outcomes[i])).join('');
+    if(!groups.has(key))groups.set(key,{row:i,cases:[]});
+    groups.get(key).cases.push(name);
+  });
+  const classes=[...groups.values()], n=classes.length;
+  requireInput(n<=10,'One-error mode accepts up to 10 distinct histories');
+  const full=(1<<n)-1;
+  const all=tests.map(t=>({
+    probe:t.name,ms:t.ms,index:t.index,
+    fails:classes.reduce((m,g,i)=>m|(Number(t.outcomes[g.row])<<i),0)
+  }));
+  // A complementary test swaps the same two continuations. Use the
+  // cheaper representative for planning, but accept either in the log.
+  const byName=new Map(all.map(t=>[t.probe,t]));
+  const cheapest=new Map();
+  for(const t of all){
+    const k=Math.min(t.fails,full^t.fails);
+    if(k&&(!cheapest.has(k)||cheapest.get(k).ms>t.ms))cheapest.set(k,t);
+  }
+  const probes=[...cheapest.values()].sort((a,b)=>a.ms-b.ms||a.index-b.index);
+  const memo=new Map();
+  // clean: no disagreement yet. spent: exactly one. A further conflict
+  // eliminates a spent group. Given the matching mask m, children are
+  // (clean & m, (spent & m) | (clean & ~m)).
+  function solve(clean,spent){
+    const live=clean|spent;
+    if(!(live&(live-1)))return {cost:0};
+    const key=(clean<<n)|spent;
+    if(memo.has(key))return memo.get(key);
+    let best={cost:Infinity};
+    for(const t of probes){
+      if(t.ms>=best.cost)break;
+      const f=t.fails;
+      // A constant answer has a branch that leaves the state unchanged.
+      // A split strictly decreases 2*|clean| + |spent| on both branches.
+      if(!(live&f)||!(live&~f))continue;
+      const pass=solve(clean&~f,(spent&~f)|(clean&f)).cost;
+      if(t.ms+pass>=best.cost)continue;
+      const fail=solve(clean&f,(spent&f)|(clean&~f)).cost;
+      const cost=t.ms+Math.max(pass,fail);
+      if(cost<best.cost)best={cost,t,pass,fail};
+    }
+    if(!best.t)throw Error('No separating test for distinct histories');
+    memo.set(key,best);return best;
+  }
+  function step(log=[]){
+    requireInput(Array.isArray(log)&&log.length<=120,'Supply up to 120 readings');
+    let clean=full,spent=0,elapsedMs=0;
+    const mismatch=Array(n).fill(null);
+    for(let i=0;i<log.length;i++){
+      const row=log[i], t=byName.get(row?.probe);
+      requireInput(t&&!Array.isArray(row)&&Object.hasOwn(row,'probe')&&Object.hasOwn(row,'outcome')&&
+        ['P','F'].includes(row.outcome)&&Object.keys(row).length===2,
+        'Reading '+(i+1)+' needs a known probe and outcome P or F');
+      const match=row.outcome==='F'?t.fails:full^t.fails;
+      for(let j=0;j<n;j++)if(clean&~match&(1<<j))mismatch[j]=i+1;
+      spent=(spent&match)|(clean&~match);clean&=match;
+      elapsedMs+=t.ms;
+    }
+    const possible=[];
+    classes.forEach((g,i)=>{
+      if((clean|spent)&(1<<i))possible.push({cases:[...g.cases],conflictAt:mismatch[i]});
+    });
+    const {cost,t,pass,fail}=solve(clean,spent);
+    return {
+      status:t?'test':possible.length?'identified':'inconsistent',
+      possible, elapsedMs, worstRemainingMs:possible.length?cost:null,
+      next:t?{probe:t.probe,ms:t.ms,afterPassMs:pass,afterFailMs:fail}:null
+    };
+  }
+  // The short CLI transcript follows the policy itself. Explicit named
+  // logs supplied to step() can also contain results from other tests.
+  function follow(pattern=''){
+    requireInput(typeof pattern==='string'&&/^[PF]{0,19}$/.test(pattern),'Use a sequence of P and F');
+    const readings=[];
+    let state=step();
+    for(const outcome of pattern){
+      requireInput(state.next,'Readings after a final diagnosis');
+      readings.push({probe:state.next.probe,outcome});
+      state=step(readings);
+    }
+    return {readings,...state};
+  }
+  return {step,follow};
+}
+
 function selfTest(){
   const small={cases:['0','1','2','3'],probes:[
     {name:'A',ms:10,fails:['0','1']},
@@ -388,12 +480,22 @@ function main(args) {
     console.log('node probeplan.js [history.json|-] [--observe=F?P | --policy] [--budget=N] [--json]\n'+
       'F = failed, P = passed, ? = unknown, in the fixed plan order. Use --observe to begin.\n'+
       'Input: {"cases":["ok","fault"],"probes":[{"name":"unit","ms":9,"fails":["fault"]}]}\n'+
+      'Use --guard or --guard=PF... to tolerate one incorrect reading (up to 10 histories).\n'+
       'Use --policy alone to export a JSON tree over all probes (up to 10 signatures).\n'+
       'Use --budget=0..200000 to limit fixed search nodes. Try --self-test for built-in checks.\n'+
       'Supply deterministic outcomes only. Planned costs do not measure real elapsed time.');
     return;
   }
   if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
+  const guard=args.filter(x=>x==='--guard'||x.startsWith('--guard='));
+  if(guard.length){
+    const paths=args.filter(x=>x!==guard[0]);
+    requireInput(guard.length===1&&paths.length<=1&&!paths[0]?.startsWith('--'),
+      'Use [history.json|-] --guard[=PF...] alone');
+    const input=paths.length?JSON.parse(require('node:fs').readFileSync(paths[0]==='-'?0:paths[0],'utf8').replace(/^\uFEFF/,'')):sample;
+    const path=guard[0]==='--guard'?'':guard[0].slice(8);
+    console.log(JSON.stringify(oneErrorPlanner(input).follow(path),null,2));return;
+  }
   const limits=args.filter(x=>/^--budget=[0-9]+$/.test(x));
   const exportTree=args.includes('--policy');
   requireInput(limits.length<=1&&args.filter(x=>x==='--policy').length<=1,'Duplicate option');
@@ -413,7 +515,7 @@ function main(args) {
   const text=format(answer)+(answer.triage?'\n\n'+guidance(answer.triage):'');
   console.log(args.includes('--json')?JSON.stringify(answer,null,2):text);
 }
-if(typeof module!=='undefined') module.exports={plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest};
+if(typeof module!=='undefined') module.exports={oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest};
 if(typeof document==='undefined'&&(typeof require==='undefined'||typeof module==='undefined'||require.main===module)){
   try {main(typeof process==='undefined'?[]:process.argv.slice(2));}
   catch(err){console.error('ProbePlan: '+err.message); if(typeof process!=='undefined') process.exitCode=2;}

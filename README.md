@@ -183,3 +183,58 @@ node test-site.cjs
 `verify.cjs` writes the adaptive test summary to `validation.json`. These results describe synthetic tests, with no estimate of real CI time savings. Use an anonymized history and compare against your measured workload.
 
 MIT license · DeltaWeave
+
+## Diagnose a build with one unreliable result
+
+A single intermittent failure can rule out the actual cause in the fixed checklist. Use the [separate diagnostic panel](https://39-null.github.io/probeplan-lab/#triage) when you trust the historical signatures but one result from the **current** build may be wrong. Open **Check for one unreliable reading**. Start fresh, or copy the marked results above once. Each click records a new run of the test the panel names, including repeats. Undo removes the last reading. Saving this session includes your input and observations, so keep it private.
+
+```sh
+node probeplan.js --guard
+node probeplan.js --guard=F
+node probeplan.js --guard=FP
+node probeplan.js history.json --guard
+```
+
+With the built-in history the first test is **cache read**, costing 35 ms. The full diagnostic session is bounded by 510 ms. Append P or F after running each recommended test. The sequence is in *recommendation* order. The ordinary `--observe` command uses fixed plan order, which may be different. To continue from an arbitrary set of observations, pass an ordered array of up to 120 readings to the Node API.
+
+```js
+const {oneErrorPlanner, sample} = require('./probeplan.js');
+const planner = oneErrorPlanner(sample);
+const observations = [{probe:'cache read', outcome:'F'}];
+const result = planner.step(observations);
+console.log(result.next, result.possible);
+```
+
+**Read the result.** For each group of cases, `conflictAt` is the 1-based position of the one result that disagrees with that group, or null. A mismatch is a possible explanation, not proof of a flaky test. Use `worstRemainingMs` as a ceiling on further test costs if you follow the recommendations. `afterPassMs` and `afterFailMs` exclude the next test itself. These values use the costs in the history, excluding planner overhead and queueing.
+
+| Status | What to do |
+| --- | --- |
+| test | Reset the test environment for this build, run the named test and record its result. |
+| identified | One historical signature remains. Its named cases may still be indistinguishable. Confirm on a clean build. |
+| inconsistent | No group explains the supplied log within one error. Stop and run the full suite. |
+
+The fault must stay fixed. A missing case, a drift in timings, repeatable flakiness or multiple incorrect readings can invalidate the answer. Use this to investigate a problem. Keep normal release checks.
+
+### Why the bound holds
+
+Group cases with identical full signatures. For up to ten groups, the planner tracks which have never disagreed and which have disagreed once. On each observation a first conflict moves a group into the second set. A second conflict removes it. The remaining possibilities depend only on these sets. The best worst-case cost is the minimum over tests of test cost plus the larger cost of the two resulting states. A test that agrees across all remaining groups would leave one branch unchanged and cannot improve the guarantee. Every other test decreases twice the number of untouched groups plus the number of groups with one disagreement. This limits a fresh session to 19 readings. There are at most 3¹⁰ states. The ordinary planner is still available for larger histories.
+
+### Offline checks
+
+```sh
+node test-guard-optimal.cjs
+node test-guard-ci.cjs
+node test-site.cjs
+```
+
+A separate search tracks disagreements per named case and asks whether any strategy can meet a deadline. For 37,288 states it accepts the reported limit and rejects a limit 1 ms smaller. Replay covers 2,147 clean and 6,700 single-error paths. Additional checks cover histories with indistinguishable cases and logs that contradict every case.
+
+The integration test runs 56 actual ShardShift audits. It generates seven dispatch matrices and eight possible configurations, including a clean one. A faulty configuration accidentally restricts one job to Linux. Each audit is priced at an illustrative 50 ms. For each case the test enumerates a clean run and a flipped answer at every possible position along the clean path. Strategies use different numbers of probes, so their path counts differ.
+
+| Strategy | Wrong diagnoses / paths | Mean clean cost | Worst cost |
+| --- | ---: | ---: | ---: |
+| Ordinary tree | 24 / 32 | 150 ms | 150 ms |
+| Check twice, break ties with a third reading, stop repeating after a disagreement | 0 / 56 | 300 ms | 350 ms |
+| One-error planner | 0 / 48 | 250 ms | 300 ms |
+
+The ordinary tree is cheaper when results are reliable. The other two tolerate one error. These are constructed configuration mistakes and modeled costs. The comparison does not estimate real incident rates or CI latency.

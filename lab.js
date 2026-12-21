@@ -84,6 +84,47 @@
     if(x.cases.length)item(t,'p','Compatible with '+x.cases.join(' / ')+'.');
     output={...result,triage:x};txt('output',pretty(output));
   }
+  let safePlan=null, log=[], diagnosis=null;
+  function resetGuard(){
+    safePlan=null;log=[];diagnosis=null;
+    byId('guard').hidden=true;byId('guard').open=false;
+    byId('guard-state').replaceChildren();byId('guard-log').replaceChildren();
+  }
+  function showGuard(){
+    if(!safePlan)return;
+    diagnosis=safePlan.step(log);
+    const {next,elapsedMs,possible,worstRemainingMs}=diagnosis;
+    const s=byId('guard-state'),history=byId('guard-log');
+    s.replaceChildren();history.replaceChildren();
+    if(!possible.length){
+      item(s,'strong','No recorded history fits, even allowing one error. Run the full suite.');
+    }else{
+      item(s,'strong',next?'Next · '+next.probe+' ('+ms(next.ms)+')':'One matching signature');
+      item(s,'p','Planned cost so far '+ms(elapsedMs)+'. At most '+ms(worstRemainingMs)+' more.');
+      if(next)item(s,'p','After a pass, allow '+ms(next.afterPassMs)+' more. After a failure, allow '+ms(next.afterFailMs)+'.');
+      for(const g of possible)item(s,'p',g.cases.join(' / ')+(g.conflictAt?' · conflicts with reading '+g.conflictAt:' · consistent so far'));
+      if(!next)item(s,'p','Verify on a clean build before releasing.');
+    }
+    for(const r of log)item(history,'li',r.probe+' · '+(r.outcome==='P'?'pass':'fail'));
+    for(const name of ['pass','fail'])byId('guard-'+name).disabled=!next;
+    byId('guard-undo').disabled=!log.length;
+  }
+  byId('guard-copy').onclick=()=>{
+    if(!safePlan)return;
+    log=result.selected.flatMap((probe,i)=>observed[i]==='?'?[]:[{probe,outcome:observed[i]}]);
+    showGuard();
+  };
+  byId('guard-reset').onclick=()=>{log=[];showGuard();};
+  byId('guard-undo').onclick=()=>{log.pop();showGuard();};
+  for(const [button,outcome] of [['pass','P'],['fail','F']]){
+    byId('guard-'+button).onclick=()=>{
+      if(!safePlan||!diagnosis.next)return;
+      log.push({probe:diagnosis.next.probe,outcome});showGuard();
+    };
+  }
+  byId('guard-save').onclick=()=>{
+    if(safePlan)download({history:source,readings:log,result:diagnosis},'guard-session.json');
+  };
   function triageView(){
     const x=result;
     metric(x.costMs,x.fullMs,'Fixed diagnostic suite','full suite',x.optimal);
@@ -99,6 +140,10 @@
       }
     }
     observations();
+    if(x.signatures.length<=10){
+      safePlan=oneErrorPlanner(source);
+      byId('guard').hidden=false;showGuard();
+    }
     byId('tree').hidden=false;
     const eligible=x.signatures.length<=10;
     byId('tree-save').hidden=byId('tree-output').hidden=byId('tree-use').hidden=!eligible;
@@ -115,6 +160,7 @@
     txt('json-title','Plan and observations');txt('download-label','Plan, evidence and current matches');
   }
   function render(){
+    resetGuard();
     tree=null;byId('tree').hidden=true;byId('tree').open=false;txt('tree-output','');
     byId('error').hidden=true;
     byId('observations').hidden=mode!=='triage';
@@ -152,6 +198,7 @@
   byId('reset').onclick=()=>{if(mode==='schedule')byId('matrix').value='';input.value=pretty(mode==='schedule'?ShardShift.sample:sample);render();};
   const matrixInput=byId('matrix');
   function edited(){
+    resetGuard();
     tree=null;byId('view').hidden=true;txt('badge','Edited');
     txt('error','Run the updated input to see a new result.');byId('error').hidden=false;output=null;
   }
