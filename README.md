@@ -37,9 +37,58 @@ The minimum completion time is 7 ms. The dispatcher gets the following matrix.
 Map each row to a runner in your CI system. Use a trusted mapping for identifiers. Run the jobs in order and prepare each fixture once, before first use. Use `--json` to see all preparation steps, assigned work, the last finish time, a lower bound, and the search status.
 
 * Use 1–8 equal-speed runners, 1–128 independent jobs and optionally up to 64 fixtures. All runners start together. Each job uses zero or one fixture. IDs begin with an ASCII letter or digit and allow letters, digits, periods, underscores and dashes, up to 64 characters. Use positive integer costs up to 1,000,000,000.
-* Rotation assigns job number i (starting at zero) to position i modulo the number of eligible runners, in declared runner order. Two greedy passes try to improve on that baseline. The search tries restricted jobs first and prunes branches that cannot finish earlier.
+* Rotation assigns job number i (starting at zero) to position i modulo the number of eligible runners, in declared runner order. Two greedy passes and a third pass over jobs sharing a fixture and runner restrictions try to improve on that baseline. The search tries restricted jobs first and prunes branches that cannot finish earlier.
 * Every subset of machines must carry all work restricted to it, including at least one setup for each required fixture. Those capacity bounds and the longest single job give a lower bound. A complete search can prove a larger minimum. The default search cap is 35,000 nodes. The CLI accepts 0–150,000. At the cap the incumbent stays usable. The solver independently replays every assignment before returning it.
 * The built-in nine-job example takes 3,890 ms under rotation and 2,445 ms under the optimal assignment. This assumes fixed costs and persistent fixtures. Queue time, dependencies, contention and flaky retries are outside the model.
+
+## Review a CI matrix before dispatch
+
+ShardShift checks a CI matrix against the original job manifest, replays setup costs on each runner and proposes a faster schedule or one that finishes at the same time with less setup.
+
+```sh
+node shardshift.js audit-suite.json --audit=audit-matrix.json
+node shardshift.js audit-suite.json --audit=audit-matrix.json --json
+node shardshift.js audit-suite.json --audit=audit-matrix.json --matrix
+```
+
+The example splits two database checks between Linux runners. Both finish at 600 ms. A Mac-only check takes 700 ms. Running the two database checks together keeps the overall finish at **700 ms** and reduces total database setup from **1,000 to 500 ms**.
+
+The matrix must contain an `include` array. Give each active runner one row with its `runner` ID and an ordered `jobs` array of IDs. Omit idle runners. The manifest defines all costs, fixtures and runner eligibility. ShardShift rejects unknown fields, duplicate assignments, missing jobs and ineligible runners. A failed audit exits with status 2 and prints no dispatch matrix. Either input may use `-` for stdin. Use a trusted mapping to turn IDs into real jobs. The planner never executes input strings.
+
+* `--json` provides the original timeline under `current`, the suggested timeline under `shards`, and a dispatchable `matrix`. The comparison uses your supplied matrix as its baseline.
+* `action` is `replace` for earlier completion or a tie with less setup. Otherwise it is `keep`. The latter preserves each runner's job order. Rows are emitted in manifest runner order.
+* `savedMs` measures the reduction in completion time. `setupDeltaMs` is new setup minus old setup. A faster schedule can require **more** setup. Check both values before adopting a change.
+* `gapUpperBoundMs` bounds how much faster a better schedule could be. It is zero when the minimum finish time is proven. Setup time is a tie-breaker among candidates and carries no global minimum guarantee.
+* `--matrix` emits the suggested matrix alone. Use `audit(suite, matrix, budget)` from Node.js for the same check. The existing `schedule` and `replay` calls still work.
+
+The planner tries grouping jobs with the same fixture and eligible runners. It orders those groups by eligibility and total duration including one setup. The search still considers jobs individually, so a large group may split. Rotation, two single-job heuristics and any audited assignment remain candidates even with `--budget=0`.
+
+### Offline verification
+
+```sh
+node shardshift.js --self-test
+node test-shards.cjs
+node test-shard-audit.cjs
+node test-shard-audit.cjs ./previous-shardshift.js
+```
+
+Only the final comparison takes a separate, trusted previous module. The prior version used here has SHA-256 `90d26001ce8dd082dd71ea2ef638c2c00edb38b044d6843a472ececca7d0747b`. All durations below are predictions from synthetic inputs. They do not measure actual pipeline latency or planner execution time.
+
+The original checks compared 2,000 small workloads against 130,475 assignments and replayed 8,001 schedules. The new audit tests enumerated another 745,795 assignments for 500 small workloads. They reconstructed both timelines in 1,665 audits, rejected 20 invalid matrices and exercised 12 CLI cases.
+
+| Workloads | Search nodes allowed | Earlier finish | Same finish, less setup | Total finish time before → after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 500 small | 0 | 14 | 40 | 183,059 → 182,711 |
+| 500 small | 5 | 14 | 39 | 183,035 → 182,687 |
+| 500 small | 150,000 | 0 | 32 | 180,249 → 180,249 |
+| 80 medium | 0 | 22 | 4 | 66,610 → 65,563 |
+| 80 medium | 35,000 | 2 | 2 | 61,760 → 61,660 |
+
+These are 580 distinct seeded workloads tested at multiple budgets. No completion time increased in these comparisons. The groups of 80 use 16–45 jobs and 3–7 runners. The default budget is 35,000 nodes.
+
+A separate stress case gives four runners eight fixtures costing 1,000 ms each, with 1, 3, 5, 7, 1, 3, 5 and 7 jobs of 100 ms per fixture. The previous solver returned 3,400 ms even at 150,000 nodes. Pairing seven jobs with one and five with three gives each runner eight jobs and two setups. The new seed reaches **2,800 ms** without search, matching the total-work lower bound of 11,200 ms divided by four. This constructed case is excluded from the comparison table.
+
+Open **Compare a current CI matrix** in the schedule editor and choose **Load example suite and matrix** to try the same audit in the browser. Clear the optional field to restore the rotation comparison.
 
 ## ProbePlan
 
@@ -71,6 +120,43 @@ The adaptive planner accepts P, F or ? for each check **in fixed plan order**. I
 
 With up to 12 remaining signatures the adaptive search minimizes expected cost among the selected checks under a uniform prior on compatible named cases. Larger sets use a greedy split. The fixed search has the same 30,000-node budget in both interfaces. Cases with identical signatures remain together.
 
+## Export a decision tree with a time limit
+
+The cheapest fixed diagnostic suite can omit a test that is useful on a single branch. With up to **10 distinct histories**, open **Compare an all-probe decision tree** on the [triage page](https://39-null.github.io/probeplan-lab/#triage), or run the following commands.
+
+```sh
+node probeplan.js history.json --policy > policy.json
+node probeplan.js history.json --budget=4 --json
+node probeplan.js --self-test
+node test-policy.cjs
+```
+
+The tree starts with no observations. Its children are named `pass` and `fail`. Run the indicated probe, take the matching branch and repeat until a leaf lists the compatible cases. If the incident might be new or the tests are flaky, collect a full regression trace before acting. The tree only models complete, deterministic histories. It cannot identify unrecorded causes.
+
+Try this four-case history.
+
+```json
+{
+  "cases": ["0","1","2","3"],
+  "probes": [
+    {"name":"A","ms":10,"fails":["0","1"]},
+    {"name":"B","ms":10,"fails":["0","2"]},
+    {"name":"C","ms":6,"fails":["0"]}
+  ]
+}
+```
+
+The minimum fixed plan uses A and B. Even when chosen adaptively they cost 20 ms for every case. The exported tree starts with A. A failure leaves cases 0 and 1, so the cheaper C suffices. A pass leaves 2 and 3, so B is still necessary. With equal frequencies the mean drops to **18 ms**, the maximum stays at **20 ms**.
+
+The planner limits the longest path to the worst cost of the selected-test adaptive strategy. For each subset of compatible histories it keeps only trees whose total cost improves on all alternatives with shorter maximum paths. Combining these lists by a shared child time limit gives the exact minimum mean under the cap. Ties favor smaller maximum cost. Each named case contributes one unit of weight, including cases that share a signature. The exported `tradeoffs` contain expected and worst costs. The solver independently traverses the tree for every case to check times and complete leaf membership.
+
+Use `--budget=0` through `--budget=200000` to limit the **fixed** search. Each complete candidate is pruned before becoming the incumbent, even if the next node reaches the cap. A necessary-test witness does not prove minimum cost. The `optimal` flag reports that separately.
+
+On 1,000 synthetic histories (4,884 named cases), 258 had lower expected cost with all probes and 128 had a lower worst cost. No history had a higher value for either metric. The mean of the per-history averages fell from 25.20106 to 23.58168 ms. Tests compared all tradeoffs with exhaustive trees on 320 histories.
+
+Run `node test-policy.cjs path/to/previous/probeplan.js` with a trusted copy of [the previous module](https://github.com/39-Null/probeplan-lab/blob/56d0af60cca2aca30088f2d1787503fcc5d04a55/probeplan.js) to include 4,009 budget comparisons. The earlier version threw four redundant-probe errors. This version produced a valid plan on each input. The 4,005 previously successful plans had equal or lower cost after the change.
+
+
 ## Reproduce the checks
 
 ```sh
@@ -78,15 +164,21 @@ node shardshift.js --self-test
 node test-shards.cjs
 node check.cjs
 node verify.cjs
+node probeplan.js --self-test
+node test-policy.cjs
+node test-shard-audit.cjs
+node test-site.cjs
 ```
 
 | Check | Offline result |
 | --- | --- |
 | Small schedules | 2,000 full-budget runs matched enumeration of 130,475 legal assignments |
-| Matrix replay | 8,001 plans checked, 6,804 certified, 1,197 reached the node limit |
+| Matrix replay | 8,001 plans checked, 6,810 certified, 1,191 reached the node limit |
 | Scheduler input and CLI | 57 invalid inputs and 15 command-line scenarios checked |
 | Fixed diagnostic plans | 600 exhaustive comparisons, 600 capped plans and 8 fixed checks passed |
 | Adaptive triage | 1,408 trajectories on 221 inputs, with 201 independent exact comparisons |
+
+`test-site.cjs` uses a simulated document and reads the real site scripts. It checks 25 CLI comparisons and 7 downloads, including both new features. It does not test layout or browser-specific behavior.
 
 `verify.cjs` writes the adaptive test summary to `validation.json`. These results describe synthetic tests, with no estimate of real CI time savings. Use an anonymized history and compare against your measured workload.
 

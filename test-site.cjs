@@ -1,0 +1,276 @@
+// Run with: node test-site.cjs
+// Browser-script smoke test, not a layout engine. No server, third-party modules or writes.
+'use strict';
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {readFileSync} = require('node:fs');
+const {spawnSync} = require('node:child_process');
+const {join} = require('node:path');
+const site = __dirname;
+const load = f => readFileSync(join(site,f),'utf8');
+const html = load('index.html');
+const scripts = [...html.matchAll(/<script src="([^"]+)" defer><\/script>/g)].map(x=>x[1]);
+assert.deepEqual(scripts,['probeplan.js','shardshift.js','lab.js']);
+assert.match(html,/connect-src 'none'/);
+assert(load('lab.css').length>0);
+const stats={loads:0,switches:0,observations:0,cliChecks:0,downloads:0,recoveries:0};
+
+function cli(name,data,flags){
+  const p=spawnSync(process.execPath,[join(site,name+'.js'),'-',...flags],{
+    input:JSON.stringify(data),encoding:'utf8',timeout:12000
+  });
+  assert.ifError(p.error);
+  assert.equal(p.status,0,p.stderr);
+  assert.equal(p.stderr,'');
+  stats.cliChecks++;
+  return JSON.parse(p.stdout);
+}
+
+class Events {
+  listeners=new Map();
+  addEventListener(k,fn) {
+    if(!this.listeners.has(k)) this.listeners.set(k,[]);
+    this.listeners.get(k).push(fn);
+  }
+  fire(type,opts={}){
+    const event={type,target:this,currentTarget:this,defaultPrevented:false,
+      preventDefault(){this.defaultPrevented=true;},...opts};
+    this['on'+type]?.call(this,event);
+    for(const f of this.listeners.get(type)||[]) f.call(this,event);
+    return event;
+  }
+}
+
+function loadPage(hash=''){
+  stats.loads++;
+  const ids=new Map(), blobs=new Map(), downloads=[], timers=[];
+  let serial=0;
+  const location={hash};
+  const win=new Events();
+  class Element extends Events {
+    constructor(tag) {
+      super();
+      this.localName=tag;this.children=[];this.attributes=new Map();
+      this.value='';this.hidden=false;this.text='';this.open=false;
+    }
+    set textContent(v){this.text=String(v);this.children=[];}
+    get textContent(){return this.text+this.children.map(x=>x.textContent).join('');}
+    set innerHTML(v){assert.fail('Unexpected use of innerHTML');}
+    appendChild(el){this.children.push(el);return el;}
+    replaceChildren(...els){this.text='';this.children=els;}
+    getAttribute(k){return this.attributes.get(k)??null;}
+    setAttribute(k,v){this.attributes.set(k,String(v));}
+    removeAttribute(k){this.attributes.delete(k);}
+    querySelectorAll(tag) {
+      return this.children.flatMap(el=>[...(el.localName===tag?[el]:[]),...el.querySelectorAll(tag)]);
+    }
+    click() {
+      const e=this.fire('click');
+      if(e.defaultPrevented || this.localName!=='a') return;
+      if(this.download) {
+        assert(blobs.has(this.href));
+        downloads.push({name:this.download,blob:blobs.get(this.href)});
+      } else {
+        const route=this.getAttribute('href');
+        assert.match(route,/^#/);
+        if(route!==location.hash) {
+          location.hash=route;
+          win.fire('hashchange'); stats.switches++;
+        }
+      }
+    }
+  }
+  // Read controls and initial attributes from the real HTML. Only dynamic
+  // subtrees need a hierarchy for the production querySelectorAll calls.
+  for(const [,tag,attrs] of html.matchAll(/<(\w+)([^<>]*\bid="[^"]+"[^<>]*)>/g)){
+    const element=new Element(tag);
+    for(const [,key,value] of attrs.matchAll(/([-\w]+)="([^"]*)"/g)) element.setAttribute(key,value);
+    element.hidden=/\bhidden\b/.test(attrs);
+    const key=element.getAttribute('id');
+    assert(!ids.has(key),'duplicate id');
+    ids.set(key,element);
+  }
+  const $=id=>{assert(ids.has(id),'Missing element '+id);return ids.get(id);};
+  const document={createElement:name=>new Element(name),getElementById:$};
+  const mockURL={
+    createObjectURL(blob){const key='blob:mock'+(++serial);blobs.set(key,blob);return key;},
+    revokeObjectURL(key){assert(blobs.delete(key));}
+  };
+  Object.assign(win,{document,location,URL:mockURL,Blob,
+    setTimeout(fn,delay){assert(delay>0);timers.push(fn);},
+    console:{log(){assert.fail('Unexpected CLI output while loading site');},
+      error(){assert.fail('Unexpected CLI error while loading site');}}});
+  win.window=win;
+  const context=vm.createContext(win);
+  for(const file of scripts) vm.runInContext(load(file),context,{filename:file,timeout:12000});
+  const data=()=>JSON.parse($('input').value);
+  const output=()=>JSON.parse($('output').textContent);
+  const edit=text=>{$('input').value=text;$('input').fire('input');};
+  const calculate=(key='ctrlKey')=>{
+    const e=$('input').fire('keydown',{key:'Enter',[key]:true});
+    assert(e.defaultPrevented);
+  };
+  function ready(mode) {
+    assert(!$('view').hidden && $('error').hidden,$('error').textContent);
+    assert.equal($(mode+'-link').getAttribute('aria-current'),'page');
+    assert.equal($(mode==='schedule'?'triage-link':'schedule-link').getAttribute('aria-current'),null);
+    assert.equal($('observations').hidden,mode!=='triage');
+    assert.equal($('audit-section').hidden,mode!=='schedule');
+    assert.match($('metric').textContent,/ ms$/);
+    assert.equal($('table').querySelectorAll('table').length,1);
+    assert($('why').textContent.length>0);
+    if(mode==='schedule'){
+      assert.match($('command').textContent,/shardshift\.js/);
+      assert.deepEqual(output(),cli('shardshift',data(),['--matrix']));
+      assert.equal($('table').querySelectorAll('tbody')[0].children.length,data().runners.length);
+    } else {
+      assert.match($('command').textContent,/probeplan\.js/);
+      assert.deepEqual(output(),cli('probeplan',data(),['--json','--observe='+output().triage.partial]));
+      assert.equal($('table').querySelectorAll('tbody')[0].children.length,output().signatures.length);
+      assert.equal($('buttons').children.length,output().selected.length);
+    }
+  }
+  function pick(partial,status) {
+    for(const [i,value] of [...partial].entries()){
+      const buttons=$('buttons').children[i].querySelectorAll('button');
+      assert.deepEqual(buttons.map(b=>b.value),['?','P','F']);
+      buttons.find(b=>b.value===value).click();
+      stats.observations++;
+      assert.equal(buttons.filter(b=>b.getAttribute('aria-pressed')==='true').length,1);
+      assert.equal(buttons.find(b=>b.getAttribute('aria-pressed')==='true').value,value);
+    }
+    assert.equal(output().triage.partial,partial);
+    assert.equal(output().triage.status,status);
+    ready('triage');
+  }
+  async function save(mode){
+    if(mode==='probeplan'){
+      const enabled=output().signatures.length<=10;
+      assert.equal($('tree-save').hidden,!enabled);
+      $('tree-save').click();
+      if(enabled){
+        assert.equal(downloads.length,1);
+        const {name,blob}=downloads.pop();
+        assert.equal(name,'policy.json');
+        const tree=JSON.parse(await blob.text());
+        assert.deepEqual(tree,cli('probeplan',data(),['--policy']));
+        assert.deepEqual(tree.tree,JSON.parse($('tree-output').textContent));
+        stats.downloads++;
+      }else assert.equal(downloads.length,0);
+    }else assert($('tree').hidden);
+    $('export').click();
+    assert.equal(downloads.length,1);
+    const {name,blob}=downloads.pop();
+    assert.equal(name,mode+'.json');
+    assert.equal(blob.type,'application/json');
+    const stored=JSON.parse(await blob.text());
+    if(mode==='shardshift') {
+      assert.deepEqual(stored,cli(mode,data(),['--json']));
+      assert.deepEqual(stored.matrix,output());
+    } else assert.deepEqual(stored,output());
+    while(timers.length) timers.shift()();
+    assert.equal(blobs.size,0);
+    stats.downloads++;
+  }
+  function bad(text){
+    edit(text);
+    assert.equal($('badge').textContent,'Edited');
+    $('tree-save').click();assert.equal(downloads.length,0);
+    assert($('view').hidden);
+    $('export').click();
+    assert.equal(downloads.length,0);
+    assert(!$('input').fire('keydown',{key:'Enter'}).defaultPrevented);
+    assert.equal($('badge').textContent,'Edited');
+    $('run').click();
+    assert($('view').hidden && !$('error').hidden && $('error').textContent);
+    $('export').click();
+    assert.equal(downloads.length,0);
+    assert.equal($('badge').textContent,'Check input');
+  }
+  return {$,ready,data,output,edit,pick,calculate,bad,save};
+}
+
+// This valid history previously exhausted the UI's 10k budget while
+// the same CLI proved optimality at 12,021 nodes.
+function hardHistory(){
+  let state=1;
+  const coin=()=> (state=(Math.imul(state,1664525)+1013904223)>>>0)/4294967296;
+  const cases=Array.from({length:22},(_,i)=>'i'+i);
+  return {cases,probes:Array.from({length:34},(_,i)=>({name:'p'+i,ms:1,fails:cases.filter(()=>coin()<.25)}))};
+}
+
+async function main(){
+  const { $,ready,data,output,edit,pick,calculate,bad,save }=loadPage();
+  ready('schedule');
+  const sample=data();
+  await save('shardshift');
+  $('load-audit').click();
+  assert.equal($('decision').hidden,false);
+  assert.match($('decision').textContent,/1,000 ms to 500 ms/);
+  assert.deepEqual(output(),cli('shardshift',data(),['--matrix','--audit='+join(site,'audit-matrix.json')]));
+  $('matrix').value='{"include":[]}';$('matrix').fire('input');assert($('view').hidden);
+  $('run').click();assert(!$('error').hidden && $('view').hidden);
+  $('reset').click();ready('schedule');assert($('decision').hidden);
+  bad('{');
+  $('reset').click();ready('schedule');stats.recoveries++;
+  assert.deepEqual(data(),sample);
+  bad(JSON.stringify({runners:['a'],jobs:[{id:'bad',ms:0}]}));
+  const draft=JSON.stringify({runners:['a','idle'],jobs:[{id:'one',ms:5,on:['a']}]});
+  edit(draft);calculate();ready('schedule');stats.recoveries++;
+  assert.match($('table').textContent,/Idle/);
+  assert.equal(output().include.length,1);
+  await save('shardshift');
+
+  $('notes').open=true;
+  $('json').open=true;
+  $('triage-link').click();
+  assert(!$('notes').open && !$('json').open);
+  pick('???','incomplete');
+  pick('PPP','match');
+  pick('PFP','ambiguous');
+  pick('FPF','unknown');
+  assert.match($('next').textContent,/Unseen pattern/);
+  pick('F??','match');
+  await save('probeplan');
+  $('clear').click();assert.equal(output().triage.partial,'???');
+  assert.equal(output().triage.status,'incomplete');
+
+  const small=JSON.stringify({cases:['stable','<em>literal</em>'],probes:[
+    {name:'raw & quoted',ms:11,fails:['<em>literal</em>']}]});
+  edit(small);calculate('metaKey');ready('triage');
+  assert.match($('table').textContent,/<em>literal<\/em>/);
+  assert.equal($('table').querySelectorAll('em').length,0);
+  pick('F','match');
+  $('schedule-link').click();assert.equal($('input').value,draft);
+  ready('schedule');
+  $('triage-link').click();assert.equal($('input').value,small);
+  ready('triage');assert.equal(output().triage.partial,'?');
+
+  bad(' '.repeat(100001));assert.match($('error').textContent,/100,000/);
+  $('reset').click();ready('triage');stats.recoveries++;
+  bad('{"cases":["duplicate","duplicate"],"probes":[]}');
+  $('schedule-link').click();ready('schedule');
+  $('triage-link').click();assert($('view').hidden && !$('error').hidden);
+  edit(JSON.stringify({cases:['only'],probes:[{name:'none',ms:5,fails:[]}]}));
+  $('run').click();ready('triage');stats.recoveries++;
+  assert.equal(output().selected.length,0);
+  assert.equal(output().triage.status,'match');
+
+  edit(JSON.stringify({cases:[...'0123'],probes:['01','02','0'].map((s,i)=>({name:'ABC'[i],ms:i===2?6:10,fails:[...s]}))}));
+  $('run').click();ready('triage');
+  assert.match($('tree-summary').textContent,/20 ms.*18 ms/);
+  await save('probeplan');
+
+  edit(JSON.stringify(hardHistory()));
+  $('run').click();ready('triage');
+  const hard=output();
+  assert(hard.explored>10000 && hard.optimal);
+  assert.equal(hard.costMs,6);
+  stats.hardCaseNodes=hard.explored;
+  await save('probeplan');
+  loadPage('#triage').ready('triage');
+  loadPage('#unrecognized').ready('schedule');
+  console.log(JSON.stringify(stats,null,2));
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});
+

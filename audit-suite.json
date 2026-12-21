@@ -1,0 +1,9 @@
+{
+  "runners": ["linux-a", "linux-b", "mac"],
+  "fixtures": [{"id": "db", "ms": 500}],
+  "jobs": [
+    {"id": "accounts", "ms": 100, "fixture": "db", "on": ["linux-a","linux-b"]},
+    {"id": "invoices", "ms": 100, "fixture": "db", "on": ["linux-b","linux-a"]},
+    {"id": "app", "ms": 700, "on": ["mac"]}
+  ]
+}

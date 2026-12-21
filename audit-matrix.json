@@ -1,0 +1,7 @@
+{
+  "include": [
+    {"runner": "mac", "jobs": ["app"]},
+    {"runner": "linux-b", "jobs": ["invoices"]},
+    {"runner": "linux-a", "jobs": ["accounts"]}
+  ]
+}

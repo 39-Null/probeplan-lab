@@ -8,6 +8,8 @@
  *
  *   node shardshift.js                      # run the built-in example
  *   node shardshift.js suite.json --matrix  # JSON ready for a CI dispatcher
+ *   node shardshift.js suite.json --audit=current.json --json
+ *   node shardshift.js suite.json --audit=- --matrix < current.json
  *   node shardshift.js - --json < suite.json
  *   node shardshift.js suite.json --budget=0    # fast deterministic seed
  *   node shardshift.js --self-test
@@ -136,7 +138,46 @@ const ShardShift=(() => {
     return best;
   }
 
-  function schedule(source,budget=35000) {
+  // A dispatch matrix omits idle runners and may list active runners in
+  // any order. Translate names back into slots, then replay the raw IDs.
+  // No times, eligibility claims or suggested commands are trusted.
+  function readMatrix(source,matrix) {
+    const {runners,jobs}=compile(source);
+    fields(matrix,['include'],'matrix');
+    insist(Array.isArray(matrix.include)&&matrix.include.length>=1&&
+      matrix.include.length<=runners.length,'Expected one matrix row per active runner');
+    const used=new Set();
+    const assignments=runners.map(()=>[]);
+    let count=0;
+    for(const row of matrix.include){
+      fields(row,['runner','jobs'],'matrix row');
+      const i=runners.indexOf(identifier(row.runner));
+      insist(i>=0&&!used.has(i),'Unknown or repeated matrix runner');
+      used.add(i);
+      insist(Array.isArray(row.jobs)&&row.jobs.length>0,'Omit empty matrix rows');
+      count+=row.jobs.length;
+      insist(count<=jobs.size,'Too many matrix jobs');
+      assignments[i]=Array.from(row.jobs,identifier);
+    }
+    return assignments;
+  }
+
+  // A fixture bundle is a candidate assignment only. Grouping by the
+  // exact eligibility mask makes every job in the bundle runnable on
+  // every candidate machine. Search may split any bundle again.
+  function bundles(jobs) {
+    const groups=new Map();
+    for(const j of jobs) {
+      const key=j.fixture?j.fixture+':'+j.mask:j.index;
+      if(!groups.has(key)) groups.set(key,{...j,ms:0,members:[]});
+      const group=groups.get(key);
+      group.ms+=j.ms;
+      group.members.push(j);
+    }
+    return [...groups.values()];
+  }
+
+  function dispatch(source,budget,existing) {
     insist(Number.isInteger(budget)&&budget>=0&&budget<=150000,'Expected a node budget from 0 to 150000');
     const data=compile(source);
     const jobs=Array.from(data.jobs.values()),n=data.runners.length;
@@ -145,14 +186,17 @@ const ShardShift=(() => {
     // eligible list, without assigning a mac-only job to a Linux runner.
     const roundRobin=row();
     for(const j of jobs)roundRobin[j.eligible[j.index%j.eligible.length]].push(j.id);
-    const baseline=replay(source,roundRobin);
+    const initial=existing||roundRobin;
+    const baseline=replay(source,initial);
     const lowerBound=capacity(data);
-    let best=baseline.finishMs,solution=roundRobin;
+    let best=baseline.finishMs,solution=initial;
+    let bestWork=baseline.workMs+baseline.setupMs;
     const loads=Array(n).fill(0);
     const warm=Array.from({length:n},()=>new Set());
     const route=row();
-    const order=jobs.slice().sort((a,b)=>a.eligible.length-b.eligible.length||
-      (b.ms+b.setup)-(a.ms+a.setup)||b.ms-a.ms||a.index-b.index);
+    const priority=(a,b)=>a.eligible.length-b.eligible.length||
+      (b.ms+b.setup)-(a.ms+a.setup)||b.ms-a.ms||a.index-b.index;
+    const order=jobs.slice().sort(priority);
     function quote(i,j){return j.ms+(warm[i].has(j.fixture)?0:j.setup);}
     function choices(j,preferWarm=false){
       return j.eligible.slice().sort((a,b)=>{
@@ -165,16 +209,33 @@ const ShardShift=(() => {
       warm[i].add(j.fixture);loads[i]+=extra;route[i].push(j.id);
       return extra;
     }
-    function record(t){
-      if(t<best){best=t;solution=route.map(a=>a.slice());}
+    // All candidates perform the same jobs. Less total runner work at
+    // equal completion therefore means less setup. Only completion
+    // time is certified: equal-time branches can still be pruned.
+    function record(t,work,rows){
+      if(t<best||(t===best&&work<bestWork)){
+        best=t;bestWork=work;solution=rows.map(a=>a.slice());
+      }
     }
-    // Two deterministic seeds. One minimizes completion, one prefers
-    // locality. Keep the feasible baseline even when both are worse.
-    for(const locality of [false,true]){
-      for(const j of order)put(choices(j,locality)[0],j);
-      record(Math.max(...loads));
+    if(existing){
+      const rotation=replay(source,roundRobin);
+      record(rotation.finishMs,rotation.workMs+rotation.setupMs,roundRobin);
+    }
+    // Keep the best of rotation, single-job greedies and a bundle pass.
+    // A reviewed matrix is itself an incumbent, even at a zero budget.
+    function seed(tasks,locality){
+      let work=0;
+      for(const t of tasks){
+        const runner=choices(t,locality)[0];
+        if(t.members)for(const j of t.members)work+=put(runner,j);
+        else work+=put(runner,t);
+      }
+      record(Math.max(...loads),work,route);
       for(let i=0;i<n;i++){loads[i]=0;warm[i].clear();route[i].length=0;}
     }
+    seed(order,false);
+    seed(order,true);
+    seed(bundles(jobs).sort(priority),false);
     const tail=Array(jobs.length+1).fill(0);
     for(let i=jobs.length-1;i>=0;i--)tail[i]=tail[i+1]+order[i].ms;
     let visited=0,cut=false;
@@ -183,7 +244,7 @@ const ShardShift=(() => {
       // A strictly better integer schedule can spend at most best-1
       // on every runner. Ignoring future setups makes the test optimistic.
       if(spent+tail[k]>(best-1)*n)return;
-      if(k===order.length){record(peak);return;}
+      if(k===order.length){record(peak,spent,route);return;}
       if(visited>=budget){cut=true;return;}
       visited++;
       const job=order[k];
@@ -198,17 +259,35 @@ const ShardShift=(() => {
     }
     visit(0,0,0);
     const result=replay(source,solution);
-    insist(result.finishMs===best&&best>=lowerBound.ms,'Internal certificate mismatch');
-    return {...result,baselineMs:baseline.finishMs,savedMs:baseline.finishMs-best,
+    insist(result.finishMs===best&&best>=lowerBound.ms&&
+      bestWork===result.workMs+result.setupMs,'Internal certificate mismatch');
+    const answer={...result,baselineMs:baseline.finishMs,savedMs:baseline.finishMs-best,
       lowerBound,optimal:!cut||best===lowerBound.ms,visited,
       // Omit empty runners so dispatch never creates a no-op job.
       matrix:{include:result.shards.filter(s=>s.jobs.length).map(s=>({runner:s.runner,jobs:s.jobs}))}};
+    if(existing){
+      answer.current=baseline;
+      answer.setupDeltaMs=result.setupMs-baseline.setupMs;
+      answer.action=answer.savedMs>0||answer.setupDeltaMs<0?'replace':'keep';
+      answer.gapUpperBoundMs=answer.optimal?0:best-lowerBound.ms;
+    }
+    return answer;
+  }
+
+  function schedule(source,budget=35000) {
+    return dispatch(source,budget);
+  }
+  function audit(source,matrix,budget=35000) {
+    return dispatch(source,budget,readMatrix(source,matrix));
   }
 
   function format(x){
     const rows=['ShardShift / '+(x.optimal?'minimum verified':'feasible, search budget reached'),
-      'Completion: '+x.baselineMs+' -> '+x.finishMs+' ms ('+x.savedMs+' ms saved vs eligible rotation)',
+      'Completion: '+x.baselineMs+' -> '+x.finishMs+' ms ('+x.savedMs+
+        ' ms saved vs '+(x.current?'supplied matrix':'eligible rotation')+')',
       'Work: '+x.workMs+' ms | cold starts: '+x.setupMs+' ms | lower bound: '+x.lowerBound.ms+' ms'];
+    if(x.current)rows.push('Decision: '+x.action+' | cold starts: '+x.current.setupMs+' -> '+x.setupMs+
+      ' ms | remaining completion gap at most '+x.gapUpperBoundMs+' ms');
     for(const s of x.shards){
       rows.push('',s.runner+' / '+s.finishMs+' ms');
       for(const t of s.steps)rows.push('  '+t.startsMs+'..'+t.endsMs+'  '+t.kind+'  '+t.id);
@@ -225,30 +304,50 @@ const ShardShift=(() => {
     insist(caught,'Eligibility failure missed');
     const quick=schedule(sample,0);
     insist(quick.finishMs<=quick.baselineMs,'Budget fallback failed');
+    const reviewed=audit(tiny,{include:[
+      {runner:'b',jobs:['y','z']},{runner:'a',jobs:['x']}
+    ]},0);
+    insist(reviewed.action==='replace'&&reviewed.savedMs===6,'Matrix audit failed');
     return 'ShardShift checks passed';
+  }
+  // Only explicitly supplied CLI paths are opened. Matrix strings are
+  // identifiers, never paths or commands. Each invocation reads stdin once.
+  function readJSON(path){
+    return JSON.parse(require('node:fs').readFileSync(path==='-'?0:path,'utf8').replace(/^\uFEFF/,''));
   }
   function main(args) {
     if(args.includes('--help')){
       console.log('node shardshift.js [suite.json|-] [--json|--matrix] [--budget=N]\n'+
+        'node shardshift.js suite.json --audit=current.json [--json|--matrix] [--budget=N]\n'+
+        'Use - for one input. Audit verifies {include:[{runner,jobs}]} and keeps a better existing plan.\n'+
+        'Use --json to compare timelines or --matrix for a dispatchable result.\n'+
         'Use --self-test for offline checks. Omit the file for a complete example. Invalid input exits 2.');
       return;
     }
     if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
-    let path,mode='text',budget;
+    let path,mode='text',budget,matrixPath;
     for(const arg of args){
       if(arg==='--json'||arg==='--matrix'){
         insist(mode==='text','Select one output format');mode=arg.slice(2);
       }else if(/^--budget=[0-9]+$/.test(arg)){
         insist(budget===undefined,'Duplicate budget');budget=Number(arg.slice(9));
+      }else if(arg.startsWith('--audit=')){
+        insist(matrixPath===undefined,'Duplicate audit path');
+        matrixPath=arg.slice(8);
+        insist(matrixPath.length>0,'Specify the current matrix after --audit=');
       }else{
         insist(!arg.startsWith('--')&&path===undefined,'See --help for usage');path=arg;
       }
     }
-    const input=path===undefined?sample:JSON.parse(require('node:fs').readFileSync(path==='-'?0:path,'utf8').replace(/^\uFEFF/,''));
-    const x=schedule(input,budget);
+    if(matrixPath!==undefined){
+      insist(path!==undefined,'Audit requires an explicit suite file or -');
+      insist(path!=='-'||matrixPath!=='-','Only one input can come from stdin');
+    }
+    const input=path===undefined?sample:readJSON(path);
+    const x=matrixPath===undefined?schedule(input,budget):audit(input,readJSON(matrixPath),budget);
     console.log(mode==='text'?format(x):JSON.stringify(mode==='matrix'?x.matrix:x,null,2));
   }
-  return {sample,schedule,replay,format,selfTest,main};
+  return {sample,schedule,replay,audit,format,selfTest,main};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=ShardShift;
 if((typeof module==='undefined'&&typeof document==='undefined')||

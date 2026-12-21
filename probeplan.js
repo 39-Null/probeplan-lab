@@ -7,6 +7,9 @@
  *   node probeplan.js history.json --json   # machine-readable plan
  *   node probeplan.js - --json < rows.json  # stdin, exit 2 for input errors
  *
+ *   node probeplan.js --policy        # bounded worst-case decision tree
+ *   node probeplan.js --budget=4       # feasible even at intermediate limits
+ *   node probeplan.js --self-test
  *   node probeplan.js --observe       # choose the next test
  *   node probeplan.js --observe=P??   # update with known outcomes
  *
@@ -99,19 +102,25 @@ function solve(all,columns,budget) {
       if(n>0 && (!choice || n*choice.ms>gain*t.ms)) { choice=t; gain=n; }
     }
     if(!choice) throw new Error('Invariant: lost distinction');
-    best.push(choice); cost+=choice.ms; left&=~choice.mask;
+    best.push(choice); left&=~choice.mask;
   }
-  // A later greedy choice can subsume an earlier one. Remove costly
-  // redundancies even when the user provides a zero-node search budget.
-  for (const t of [...best].sort((a,b)=>b.ms-a.ms||b.index-a.index)){
-    const subset=best.filter(u=>u!==t);
-    if (subset.reduce((x,u)=>x|u.mask,0n)===all){best=subset;cost-=t.ms;}
+  // A later choice can subsume an earlier one. The bound may be hit
+  // immediately after ANY new complete path, including one found by DFS.
+  // Keep an irredundant incumbent so each test has its own witness.
+  function accept(path){
+    best=path;
+    for(const t of [...path].sort((a,b)=>b.ms-a.ms||b.index-a.index)){
+      const subset=best.filter(u=>u!==t);
+      if(subset.reduce((x,u)=>x|u.mask,0n)===all)best=subset;
+    }
+    cost=best.reduce((s,t)=>s+t.ms,0);
   }
+  accept(best);
   const seen=new Map();
   let visited=0,cut=false;
   function visit(remaining,spent,path) {
     if(spent>=cost || (seen.get(remaining)??Infinity)<=spent) return;
-    if(!remaining){cost=spent; best=path; return;}
+    if(!remaining){accept(path);return;}
     if(visited>=budget){cut=true;return;}
     seen.set(remaining,spent); visited++;
     // Branch on a hard pair. A packing of pairs with disjoint witness sets
@@ -259,25 +268,152 @@ function guidance(x) {
   else lines.push(x.action);
   return lines.join('\n');
 }
+// Derive a full decision tree, even if it uses a test omitted from the
+// cheapest fixed suite. The cost guarantee is relative to the old adaptive
+// traversal, which itself can never exceed the fixed suite's cost.
+// A plan is not a diagnosis for an incident outside the supplied history.
+function policy(data,budget=30000) {
+  const fixed=plan(data,budget);
+  const groups=fixed.signatures;
+  requireInput(groups.length<=10,'Policy export supports up to 10 distinct signatures. Use --observe for larger histories.');
+  const reference=triage(data,fixed);
+  const cap=reference.worstRemainingMs??0;
+  const {names,tests}=normalize(data);
+  const reps=groups.map(g=>names.indexOf(g.cases[0]));
+  const probes=tests.map(t=>({
+    name:t.name,ms:t.ms,
+    fails:reps.reduce((mask,r,i)=>mask|(Number(t.outcomes[r])<<i),0)
+  }));
+  const memo=new Map();
+  const indices=groups.map((_,i)=>i);
+  // For each compatible subset keep the least total cost at every
+  // useful worst-case limit. Keeping only the cheapest subtree could
+  // silently discard a slightly costlier branch that fits the limit.
+  function frontier(mask){
+    if(memo.has(mask))return memo.get(mask);
+    const ids=indices.filter(i=>mask&(1<<i));
+    if(ids.length===1) {
+      const leaf=[{sum:0,worst:0,tree:{cases:groups[ids[0]].cases.slice()}}];
+      memo.set(mask,leaf);return leaf;
+    }
+    const mass=ids.reduce((n,i)=>n+groups[i].cases.length,0);
+    const byWorst=new Map();
+    for(const t of probes){
+      const f=t.fails&mask,p=mask^f;
+      if(!p||!f||t.ms>cap)continue;
+      const left=frontier(p),right=frontier(f);
+      // Lists have increasing worst and strictly decreasing summed
+      // cost. Sweep both lists at a common child deadline. For any
+      // such deadline, the last affordable item on each side is best.
+      let i=-1,j=-1;
+      while(i+1<left.length||j+1<right.length){
+        const limit=Math.min(left[i+1]?.worst??Infinity,right[j+1]?.worst??Infinity);
+        const worst=t.ms+limit;
+        if(worst>cap)break;
+        if(left[i+1]?.worst===limit)i++;
+        if(right[j+1]?.worst===limit)j++;
+        if(i<0||j<0)continue;
+        const sum=t.ms*mass+left[i].sum+right[j].sum;
+        if(sum<(byWorst.get(worst)?.sum??Infinity)){
+          byWorst.set(worst,{sum,worst,tree:{
+            probe:t.name,ms:t.ms,pass:left[i].tree,fail:right[j].tree
+          }});
+        }
+      }
+    }
+    const useful=[];
+    for(const r of [...byWorst.values()].sort((a,b)=>a.worst-b.worst)){
+      if(!useful.length||r.sum<useful[useful.length-1].sum)useful.push(r);
+    }
+    memo.set(mask,useful);return useful;
+  }
+  const choices=frontier((1<<groups.length)-1);
+  const best=choices[choices.length-1];
+  if(!best)throw new Error('No tree fits a known feasible cost bound');
+  const profile={
+    prior:'uniform over named cases',
+    baseline:{fixedMs:fixed.costMs,expectedMs:reference.expectedRemainingMs??0,worstMs:cap},
+    expectedMs:best.sum/names.length,worstMs:best.worst,
+    tradeoffs:choices.map(x=>({expectedMs:x.sum/names.length,worstMs:x.worst})),
+    tree:best.tree
+  };
+  if(profile.expectedMs>profile.baseline.expectedMs||profile.worstMs>cap)
+    throw new Error('Tree violated its baseline');
+  auditPolicy(data,profile);
+  return profile;
+}
+
+// Re-enact every known incident using only raw pass/fail rows. Check the
+// entire membership of each leaf, not just the presence of the target.
+function auditPolicy(data,answer) {
+  const {names,tests}=normalize(data);
+  const byName=new Map(tests.map(t=>[t.name,t]));
+  const traces=names.map((_,i)=>tests.map(t=>Number(t.outcomes[i])).join(''));
+  let sum=0,worst=0;
+  names.forEach((_,i)=>{
+    const used=new Set();
+    let t=answer.tree,ms=0;
+    while(t && Object.hasOwn(t,'probe')){
+      const probe=byName.get(t.probe);
+      requireInput(probe&&!used.has(probe)&&t.ms===probe.ms,'Invalid tree step');
+      used.add(probe);
+      ms+=probe.ms;t=probe.outcomes[i]?t.fail:t.pass;
+    }
+    const group=names.filter((_,j)=>traces[i]===traces[j]);
+    requireInput(t && Array.isArray(t.cases) && group.length===t.cases.length &&
+      group.every(n=>t.cases.includes(n)), 'Tree changed a diagnosis');
+    sum+=ms;worst=Math.max(ms,worst);
+  });
+  requireInput(answer.expectedMs===sum/names.length&&answer.worstMs===worst,'Tree costs do not replay');
+  return true;
+}
+
+function selfTest(){
+  const small={cases:['0','1','2','3'],probes:[
+    {name:'A',ms:10,fails:['0','1']},
+    {name:'B',ms:10,fails:['0','2']},
+    {name:'C',ms:6,fails:['0']}
+  ]};
+  const tree=policy(small);
+  requireInput(tree.baseline.expectedMs===20&&tree.expectedMs===18&&tree.worstMs===20,'Branch costs changed');
+  const stopped={cases:[...'012345'],probes:['123','1235','125','124','14'].map((s,i)=>
+    ({name:'p'+i,ms:[19,2,19,20,19][i],fails:[...s]}))};
+  for(let budget=0;budget<=8;budget++)plan(stopped,budget);
+  requireInput(plan(stopped,4).costMs===57,'Interrupted plan was not pruned');
+  return 'ProbePlan checks passed';
+}
+
 function main(args) {
   if(args.includes('--help')){
-    console.log('node probeplan.js [history.json|-] [--observe=F?P] [--json]\n'+
+    console.log('node probeplan.js [history.json|-] [--observe=F?P | --policy] [--budget=N] [--json]\n'+
       'F = failed, P = passed, ? = unknown, in the fixed plan order. Use --observe to begin.\n'+
       'Input: {"cases":["ok","fault"],"probes":[{"name":"unit","ms":9,"fails":["fault"]}]}\n'+
+      'Use --policy alone to export a JSON tree over all probes (up to 10 signatures).\n'+
+      'Use --budget=0..200000 to limit fixed search nodes. Try --self-test for built-in checks.\n'+
       'Supply deterministic outcomes only. Planned costs do not measure real elapsed time.');
     return;
   }
+  if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
+  const limits=args.filter(x=>/^--budget=[0-9]+$/.test(x));
+  const exportTree=args.includes('--policy');
+  requireInput(limits.length<=1&&args.filter(x=>x==='--policy').length<=1,'Duplicate option');
+  const budget=limits.length?Number(limits[0].slice(9)):30000;
+  args=args.filter(x=>!limits.includes(x)&&x!=='--policy');
   const flags=args.filter(x=>x==='--observe'||x.startsWith('--observe='));
   const files=args.filter(x=>x!=='--json'&&!flags.includes(x));
   requireInput(flags.length<=1&&files.length<=1&&!(files[0]||'').startsWith('--'),'See --help for usage');
   const input=files.length?JSON.parse(require('node:fs').readFileSync(files[0]==='-'?0:files[0],'utf8').replace(/^\uFEFF/,'')):sample;
-  const answer=plan(input);
+  if(exportTree){
+    requireInput(!flags.length,'--policy starts from the full history. Use --observe separately.');
+    console.log(JSON.stringify(policy(input,budget),null,2));return;
+  }
+  const answer=plan(input,budget);
   if(flags.length || !files.length) answer.triage=triage(input,answer,
     flags[0]==='--observe'||!flags.length?undefined:flags[0].slice('--observe='.length));
   const text=format(answer)+(answer.triage?'\n\n'+guidance(answer.triage):'');
   console.log(args.includes('--json')?JSON.stringify(answer,null,2):text);
 }
-if(typeof module!=='undefined') module.exports={plan,certify,format,sample,advise,triage};
+if(typeof module!=='undefined') module.exports={plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest};
 if(typeof document==='undefined'&&(typeof require==='undefined'||typeof module==='undefined'||require.main===module)){
   try {main(typeof process==='undefined'?[]:process.argv.slice(2));}
   catch(err){console.error('ProbePlan: '+err.message); if(typeof process!=='undefined') process.exitCode=2;}

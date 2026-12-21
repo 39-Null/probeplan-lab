@@ -25,6 +25,12 @@
 <div class="heading"><h2>Input <span>JSON</span></h2><button type="button" id="reset">Reset example</button></div>
 <label for="input" id="spec"></label>
 <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="100000"></textarea>
+<details id="audit-section">
+<summary>Compare a current CI matrix</summary>
+<label for="matrix">Optional dispatch JSON with an include array. Leave empty to compare with rotation.</label>
+<textarea id="matrix" spellcheck="false" maxlength="100000" placeholder='{"include":[{"runner":"a","jobs":["build"]}]}'></textarea>
+<button id="load-audit" type="button">Load example suite and matrix</button>
+</details>
 <div class="actions"><button class="primary" id="run">Calculate</button><span>Ctrl + Enter</span></div>
 <p class="small">Runs locally. Nothing you enter is sent to a server. Only use synthetic or sanitized input.</p>
 </section>
@@ -34,12 +40,20 @@
 <div id="view">
 <div class="summary"><div><div id="metric"></div><div class="secondary" id="measure"></div></div>
 <div class="savings"><strong id="saving"></strong><div class="secondary" id="basis"></div></div></div>
+<p id="decision" hidden></p>
 <div id="observations" hidden>
 <div class="heading"><h3>Observed outcomes</h3><button id="clear">Clear</button></div>
 <div id="buttons"></div>
 <div id="next"></div>
 </div>
 <div id="table"></div>
+<details id="tree" hidden>
+<summary>Compare an all-probe decision tree</summary>
+<p id="tree-summary"></p>
+<p id="tree-use">This alternative starts before any observations. At each node run the named test and follow its pass or fail branch. The buttons above apply only to the fixed suite.</p>
+<pre id="tree-output"></pre>
+<button type="button" id="tree-save">Save decision tree</button>
+</details>
 <details id="notes"><summary>Why this plan?</summary><div id="why"></div></details>
 <details id="json"><summary id="json-title">Machine output</summary><pre id="output"></pre></details>
 <div class="actions"><button type="button" id="export">Save JSON</button><span id="download-label"></span></div>

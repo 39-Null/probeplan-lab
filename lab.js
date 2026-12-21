@@ -9,7 +9,7 @@
   }
   const ms=n=>n.toLocaleString('en-US',{maximumFractionDigits:2})+' ms';
   const pretty=x=>JSON.stringify(x,null,2);
-  let mode,source,result,observed,output;
+  let mode,source,result,observed,output,tree;
   const drafts={};
   const labels={
     schedule:['ShardShift / Automation','Split a test run across machines.',
@@ -48,7 +48,12 @@
   }
   function scheduleView(){
     const x=result,b=x.lowerBound;
-    metric(x.finishMs,x.baselineMs,'Last runner finishes','rotation',x.optimal);
+    metric(x.finishMs,x.baselineMs,'Last runner finishes',x.current?'current plan':'rotation',x.optimal);
+    if(x.current){
+      byId('decision').hidden=false;
+      txt('decision',(x.action==='keep'?'Keep this assignment.':'Replacement available.')+
+        ' Total setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.');
+    }
     table('Dispatch plan',['Runner','Jobs in order','Finish'],x.shards.map(s=>{
       const setup=s.steps.filter(step=>step.kind==='setup');
       return [s.runner,[s.jobs.join(' → ')||'Idle',setup.length?'Prepare '+setup.map(v=>v.id).join(', '):''],ms(s.finishMs)];
@@ -94,18 +99,36 @@
       }
     }
     observations();
+    byId('tree').hidden=false;
+    const eligible=x.signatures.length<=10;
+    byId('tree-save').hidden=byId('tree-output').hidden=byId('tree-use').hidden=!eligible;
+    if(eligible){
+      tree=policy(source);
+      txt('tree-summary','Average path across all known cases: '+ms(tree.baseline.expectedMs)+
+        ' using the selected tests, '+ms(tree.expectedMs)+' with all tests available. Longest path: '+
+        ms(tree.worstMs)+' (limit '+ms(tree.baseline.worstMs)+').');
+      txt('tree-output',pretty(tree.tree));
+    }else txt('tree-summary','The full-tree comparison supports up to 10 distinct histories. Continue with the selected tests above.');
     table('Historical signatures',['Pass / Fail','Possible causes'],x.signatures.map(g=>[g.signature||'None',g.cases.join(' / ')]));
     item(byId('why'),'p','The fixed plan retains all '+x.distinctPairs+' distinguishable case pairs. P means pass and F means fail, in the order shown above.');
     for(const w of x.witnesses)item(byId('why'),'p','Without “'+w.probe+'”, '+w.pair[0]+' and '+w.pair[1]+' would look identical.');
     txt('json-title','Plan and observations');txt('download-label','Plan, evidence and current matches');
   }
   function render(){
+    tree=null;byId('tree').hidden=true;byId('tree').open=false;txt('tree-output','');
     byId('error').hidden=true;
     byId('observations').hidden=mode!=='triage';
+    byId('audit-section').hidden=mode!=='schedule';
+    byId('decision').hidden=true;
+    const matrix=byId('matrix').value.trim();
     try{
       if(input.value.length>100000)throw Error('Use at most 100,000 characters.');
       source=JSON.parse(input.value);
-      if(mode==='schedule'){result=ShardShift.schedule(source);scheduleView();}
+      if(mode==='schedule'){
+        if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
+        result=matrix?ShardShift.audit(source,JSON.parse(matrix)):ShardShift.schedule(source);
+        scheduleView();
+      }
       else{result=plan(source);triageView();}
       byId('view').hidden=false;
     }catch(e){
@@ -126,17 +149,28 @@
   }
   byId('clear').onclick=()=>{observed='?'.repeat(result.selected.length);observations();};
   byId('run').onclick=render;
-  byId('reset').onclick=()=>{input.value=pretty(mode==='schedule'?ShardShift.sample:sample);render();};
-  input.addEventListener('input',()=>{
-    byId('view').hidden=true;txt('badge','Edited');
+  byId('reset').onclick=()=>{if(mode==='schedule')byId('matrix').value='';input.value=pretty(mode==='schedule'?ShardShift.sample:sample);render();};
+  const matrixInput=byId('matrix');
+  function edited(){
+    tree=null;byId('view').hidden=true;txt('badge','Edited');
     txt('error','Run the updated input to see a new result.');byId('error').hidden=false;output=null;
-  });
+  }
+  input.addEventListener('input',edited);
+  matrixInput.addEventListener('input',edited);
+  byId('load-audit').onclick=()=>{
+    input.value=pretty({"runners":["linux-a","linux-b","mac"],"fixtures":[{"id":"db","ms":500}],"jobs":[{"id":"accounts","ms":100,"fixture":"db","on":["linux-a","linux-b"]},{"id":"invoices","ms":100,"fixture":"db","on":["linux-b","linux-a"]},{"id":"app","ms":700,"on":["mac"]}]});
+    matrixInput.value=pretty({"include":[{"runner":"mac","jobs":["app"]},{"runner":"linux-b","jobs":["invoices"]},{"runner":"linux-a","jobs":["accounts"]}]});
+    render();
+  };
+  matrixInput.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();render();}});
   input.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();render();}});
-  byId('export').onclick=()=>{
-    if(!output)return;
+  byId('export').onclick=()=>download(output,mode==='schedule'?'shardshift.json':'probeplan.json');
+  byId('tree-save').onclick=()=>download(tree,'policy.json');
+  function download(value,name){
+    if(!value)return;
     const a=document.createElement('a');
-    a.href=URL.createObjectURL(new Blob([pretty(output)+'\n'],{type:'application/json'}));
-    a.download=mode==='schedule'?'shardshift.json':'probeplan.json';a.click();
+    a.href=URL.createObjectURL(new Blob([pretty(value)+'\n'],{type:'application/json'}));
+    a.download=name;a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),5000);
   };
   window.addEventListener('hashchange',open);open();
