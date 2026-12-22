@@ -222,6 +222,26 @@ async function main(){
   $('run').click();assert(!$('error').hidden && $('view').hidden);
   $('reset').click();ready('schedule');assert($('decision').hidden);
 
+  $('load-recovery').click();
+  assert.deepEqual(data(),JSON.parse(load('recovery.json')));
+  assert.deepEqual(output(),cli('shardshift',data(),['--resume','--matrix']));
+  assert.match($('decision').textContent,/2 checks confirmed.*2 displaced/);
+  assert.match($('command').textContent,/--resume recovery.json/);
+  const recovery=data();
+  assert.equal($('metric').textContent,'630 ms');
+  assert.equal($('saving').textContent,'420 ms saved');
+  assert.equal($('view').hidden,false);
+  $('matrix').value='{}';$('run').click();
+  assert($('view').hidden);assert.match($('error').textContent,/separate matrix/);
+  $('matrix').value='';
+  recovery.checkpoints[0].done=['lint'];
+  edit(JSON.stringify(recovery));$('run').click();assert($('view').hidden);
+  assert.match($('error').textContent,/prefix/);
+  for(const [k,row] of recovery.matrix.include.entries())recovery.checkpoints[k].done=row.jobs;
+  edit(JSON.stringify(recovery));$('run').click();
+  assert.equal($('view').hidden,false);assert.match($('decision').textContent,/Skip dispatch/);
+  assert.deepEqual(output(),{include:[]});
+  $('reset').click();ready('schedule');
   // The policy example must agree with the CLI for both modes,
   // including export, reset, edits, linked tabs and invalid drafts.
   const cap=$('hold-setup'), auditFile='--audit='+join(site,'policy-matrix.json');

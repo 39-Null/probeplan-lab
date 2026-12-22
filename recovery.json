@@ -1,0 +1,93 @@
+{
+  "suite": {
+    "runners": [
+      "linux-a",
+      "linux-b",
+      "linux-c"
+    ],
+    "fixtures": [
+      {
+        "id": "db",
+        "ms": 600
+      }
+    ],
+    "jobs": [
+      {
+        "id": "schema",
+        "ms": 120,
+        "fixture": "db"
+      },
+      {
+        "id": "orders",
+        "ms": 350,
+        "fixture": "db"
+      },
+      {
+        "id": "api",
+        "ms": 280,
+        "fixture": "db"
+      },
+      {
+        "id": "format",
+        "ms": 60
+      },
+      {
+        "id": "lint",
+        "ms": 460
+      },
+      {
+        "id": "unit",
+        "ms": 170
+      }
+    ]
+  },
+  "matrix": {
+    "include": [
+      {
+        "runner": "linux-a",
+        "jobs": [
+          "schema",
+          "lint"
+        ]
+      },
+      {
+        "runner": "linux-b",
+        "jobs": [
+          "format",
+          "unit"
+        ]
+      },
+      {
+        "runner": "linux-c",
+        "jobs": [
+          "orders",
+          "api"
+        ]
+      }
+    ]
+  },
+  "checkpoints": [
+    {
+      "runner": "linux-a",
+      "online": true,
+      "done": [
+        "schema"
+      ],
+      "warm": [
+        "db"
+      ]
+    },
+    {
+      "runner": "linux-b",
+      "online": true,
+      "done": [
+        "format"
+      ]
+    },
+    {
+      "runner": "linux-c",
+      "online": false,
+      "done": []
+    }
+  ]
+}

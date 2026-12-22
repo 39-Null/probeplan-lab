@@ -115,6 +115,24 @@ A separate stress case gives four runners eight fixtures costing 1,000 ms each, 
 
 `test-setup.cjs` enumerates another 300,397 assignments for 771 cases. All 6,939 runs check a replayed assignment and both proof flags against enumeration. With 150,000 nodes, all three modes certify the exact optimum in every case. In 110 cases the setup limit increases the minimum feasible finish. Smaller budgets produce 165 calls that certify only the finish. Use **Load example suite and matrix** for the 700 ms example. Turn off the setup limit and clear the matrix to return to rotation.
 
+## Recover after a runner outage
+
+The default plan starts every runner at once. Use recovery when a runner disappears during an otherwise independent build. Stop the old workers first and record exactly which jobs have completed. Use only confirmed results for the same revision. If the status of an in-flight job is uncertain, leave it out of the completed prefix and retry it only if this is safe.
+
+```sh
+node shardshift.js --resume recovery.json --json
+node shardshift.js --resume recovery.json --matrix
+node shardshift.js --resume - --json < recovery.json
+```
+
+Try **Try a runner outage** in the [schedule demo](https://39-null.github.io/probeplan-lab/#schedule). The same [example checkpoint](recovery.json) contains the original suite, the original dispatch matrix and one checkpoint per runner. Runner C has dropped out, and two checks have finished. Keeping the surviving queues and rotating the two displaced checks would require 1,050 ms and another database setup. Moving both database checks to the runner that still has the database ready finishes in **630 ms** with no additional setup. The other runner handles lint and unit tests. This reaches the lower bound of 1,260 ms of work divided by two runners.
+
+For each checkpoint, supply the runner ID, an explicit boolean `online`, and `done` as the exact ordered prefix of confirmed jobs. Include empty prefixes for idle runners. An online runner may declare retained fixtures in `warm`. Each must have been used by a completed job there. Omit this field if the environment was reset. An outage never transfers a warm fixture to another machine. The program checks consistency. Your build system must establish that the results and retained environments are genuine.
+
+Inspect the full output first. Time starts at the recovery barrier. It excludes elapsed time, downtime, lost partial work and the cost of collecting the checkpoint. The optimizer tries to reduce the remaining finish time, then remaining setup. The result covers every original job exactly once across the completed prefixes and the new matrix. If all jobs are confirmed, the action is `complete` and the matrix is empty. Skip dispatch in this case. If no survivor can run a remaining job, the CLI exits with status 2 and emits no matrix. The setup limit for a normal matrix audit does not apply during recovery.
+
+Use `node resume-audit.cjs` for an independent check. The test enumerates 52,710 assignments for small examples and verifies both optimization objectives. It also rejects invalid histories and checks bounded searches. These are simulations. Actual job durations can change, and optimality applies only to the supplied costs. A longest-job-first queue is a useful alternative when setup is negligible.
+
 ## ProbePlan
 
 ```sh

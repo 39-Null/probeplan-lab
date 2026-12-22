@@ -25,6 +25,10 @@
 <div class="heading"><h2>Input <span>JSON</span></h2><button type="button" id="reset">Reset example</button></div>
 <label for="input" id="spec"></label>
 <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="100000"></textarea>
+<div id="recovery-section" hidden>
+<button type="button" id="load-recovery">Try a runner outage</button>
+<span class="small">Resume from a confirmed checkpoint after every worker stops.</span>
+</div>
 <details id="audit-section">
 <summary>Compare a current CI matrix</summary>
 <label for="matrix">Dispatch JSON with an include array. For rotation, clear this field and turn off the limit.</label>

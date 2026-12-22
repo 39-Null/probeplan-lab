@@ -49,9 +49,20 @@
   const hold=byId('hold-setup');
   const policySuite={"runners":["linux-a","linux-b"],"fixtures":[{"id":"db","ms":100}],"jobs":[{"id":"users","ms":100,"fixture":"db"},{"id":"orders","ms":100,"fixture":"db"},{"id":"report","ms":100,"fixture":"db"},{"id":"exports","ms":100,"fixture":"db"},{"id":"lint","ms":120}]};
   const policyMatrix={"include":[{"runner":"linux-a","jobs":["users","orders","report","exports","lint"]}]};
+  const recoveryDemo={"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170}]},"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api"]}]},"checkpoints":[{"runner":"linux-a","online":true,"done":["schema"],"warm":["db"]},{"runner":"linux-b","online":true,"done":["format"]},{"runner":"linux-c","online":false,"done":[]}]};
   function showCommand(){
     if(mode!=='schedule')return;
     const matrix=byId('matrix').value.trim();
+    if(input.value.length<=100000){
+      try{
+        const data=JSON.parse(input.value);
+        if(data&&Object.hasOwn(data,'checkpoints')){
+          const f=input.value===pretty(recoveryDemo)?'recovery.json':'checkpoint.json';
+          txt('command','node shardshift.js --resume '+f+' --json');
+          return;
+        }
+      }catch{}
+    }
     const demo=input.value===pretty(policySuite)&&matrix===pretty(policyMatrix);
     const file=demo?'policy-suite.json':'suite.json';
     const audit=matrix||hold.checked?' --audit='+(demo?'policy-matrix.json':'current.json'):'';
@@ -60,9 +71,27 @@
   function scheduleView(){
     const x=result,b=x.lowerBound,forced=x.activationBound;
     const limited=x.setupLimitMs!==undefined;
-    metric(x.finishMs,x.baselineMs,'Last runner finishes',x.current?'current plan':'rotation',x.optimal);
+    if(x.action==='complete'){
+      metric(0,0,'Remaining work','confirmed',true);
+      txt('badge','All checks confirmed');
+      txt('decision','Nothing remains. Skip dispatch.');byId('decision').hidden=false;
+      table('Completed checks',['Job','Status'],x.recovery.confirmed.map(id=>[id,'Confirmed']));
+      item(byId('why'),'p','Every job was recorded as completed in its original queue.');
+      output=x;txt('json-title','No jobs left');txt('output',pretty(x.matrix));txt('download-label','Completion report');
+      return;
+    }
+    metric(x.finishMs,x.baselineMs,x.recovery?'Time to finish remaining checks':'Last runner finishes',
+      x.recovery?'queue repair':x.current?'current plan':'rotation',x.optimal);
     if(limited)txt('badge',x.optimal?'Minimum within limit':'Within setup limit');
-    if(x.current){
+    if(x.recovery){
+      byId('decision').hidden=false;
+      txt('decision',x.recovery.confirmed.length+' checks confirmed. '+x.recovery.orphan+
+        ' displaced. Remaining setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.');
+      item(byId('why'),'p','Offline runners: '+(x.recovery.lost.join(', ')||'none')+
+        '. Confirmed jobs: '+(x.recovery.confirmed.join(', ')||'none')+'. The comparison keeps each surviving queue and rotates displaced jobs.');
+      item(byId('why'),'p','Only use this plan after all old workers have stopped. Confirm the remaining jobs can be retried and the listed warm environments still exist.');
+      for(const row of x.recovery.retained)item(byId('why'),'p','Keep on '+row.runner+' — '+row.warm.join(', '));
+    }else if(x.current){
       byId('decision').hidden=false;
       txt('decision',(x.action==='keep'?'Keep this assignment.':'Replacement available.')+
         ' Total setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.'+
@@ -187,6 +216,7 @@
     tree=null;byId('tree').hidden=true;byId('tree').open=false;txt('tree-output','');
     byId('error').hidden=true;
     byId('observations').hidden=mode!=='triage';
+    byId('recovery-section').hidden=mode!=='schedule';
     byId('audit-section').hidden=mode!=='schedule';
     byId('decision').hidden=true;
     const matrix=byId('matrix').value.trim();
@@ -198,7 +228,10 @@
         if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
         if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
         const review=hold.checked?ShardShift.auditWithinSetup:ShardShift.audit;
-        result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
+        if(source&&Object.hasOwn(source,'checkpoints')){
+          if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit before resuming.');
+          result=ShardShift.resume(source);
+        }else result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
         scheduleView();
       }
       else{result=plan(source);triageView();}
@@ -232,6 +265,9 @@
   input.addEventListener('input',edited);
   matrixInput.addEventListener('input',edited);
   hold.addEventListener('change',render);
+  byId('load-recovery').onclick=()=>{
+    input.value=pretty(recoveryDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
+  };
   byId('load-policy').onclick=()=>{
     input.value=pretty(policySuite);
     matrixInput.value=pretty(policyMatrix);
