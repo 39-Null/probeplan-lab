@@ -37,7 +37,7 @@ The minimum completion time is 7 ms. The dispatcher gets the following matrix.
 Map each row to a runner in your CI system. Use a trusted mapping for identifiers. Run the jobs in order and prepare each fixture once, before first use. Use `--json` to see all preparation steps, assigned work, the last finish time, a lower bound, and the search status.
 
 * Use 1–8 equal-speed runners, 1–128 independent jobs and optionally up to 64 fixtures. All runners start together. Each job uses zero or one fixture. IDs begin with an ASCII letter or digit and allow letters, digits, periods, underscores and dashes, up to 64 characters. Use positive integer costs up to 1,000,000,000.
-* Rotation assigns job number i (starting at zero) to position i modulo the number of eligible runners, in declared runner order. Two greedy passes and a third pass over jobs sharing a fixture and runner restrictions try to improve on that baseline. The search tries restricted jobs first and prunes branches that cannot finish earlier.
+* Rotation assigns job number i (starting at zero) to position i modulo the number of eligible runners, in declared runner order. Two greedy passes and a third pass over jobs sharing a fixture and runner restrictions try to improve on that baseline. The search tries restricted jobs first. Each stage prunes branches that cannot improve its objective.
 * Every subset of machines must carry all work restricted to it, including at least one setup for each required fixture. Those capacity bounds and the longest single job give a lower bound. A complete search can prove a larger minimum. The default search cap is 35,000 nodes. The CLI accepts 0–150,000. At the cap the incumbent stays usable. The solver independently replays every assignment before returning it.
 * The built-in nine-job example takes 3,890 ms under rotation and 2,445 ms under the optimal assignment. This assumes fixed costs and persistent fixtures. Queue time, dependencies, contention and flaky retries are outside the model.
 
@@ -58,10 +58,35 @@ The matrix must contain an `include` array. Give each active runner one row with
 * `--json` provides the original timeline under `current`, the suggested timeline under `shards`, and a dispatchable `matrix`. The comparison uses your supplied matrix as its baseline.
 * `action` is `replace` for earlier completion or a tie with less setup. Otherwise it is `keep`. The latter preserves each runner's job order. Rows are emitted in manifest runner order.
 * `savedMs` measures the reduction in completion time. `setupDeltaMs` is new setup minus old setup. A faster schedule can require **more** setup. Check both values before adopting a change.
-* `gapUpperBoundMs` bounds how much faster a better schedule could be. It is zero when the minimum finish time is proven. Setup time is a tie-breaker among candidates and carries no global minimum guarantee.
+* `gapUpperBoundMs` bounds how much faster a better schedule could be. It is zero when the minimum finish time is proven. `optimal` certifies the finish time. `setupOptimal` also certifies the least setup among schedules at that finish.
 * `--matrix` emits the suggested matrix alone. Use `audit(suite, matrix, budget)` from Node.js for the same check. The existing `schedule` and `replay` calls still work.
 
-The planner tries grouping jobs with the same fixture and eligible runners. It orders those groups by eligibility and total duration including one setup. The search still considers jobs individually, so a large group may split. Rotation, two single-job heuristics and any audited assignment remain candidates even with `--budget=0`.
+The planner tries grouping jobs with the same fixture and eligible runners. It orders those groups by eligibility and total duration including one setup. The search still considers jobs individually, so a large group may split. Rotation, two single-job heuristics and any audited assignment remain candidates even with `--budget=0`, subject to the chosen setup limit.
+
+### Set a setup budget
+
+Open **Compare a current CI matrix** in the schedule editor. Choose **Try a setup limit**, then toggle **Limit total setup to the current matrix** to compare schedules. The same example runs offline.
+
+```sh
+node shardshift.js policy-suite.json --audit=policy-matrix.json --json
+node shardshift.js policy-suite.json --audit=policy-matrix.json --hold-setup --json
+```
+
+Four database checks each take 100 ms. Each runner needs 100 ms to install the database before its first check. Lint takes 120 ms without any setup.
+
+| Choice | Last finish | Total setup | Assignment |
+| --- | ---: | ---: | --- |
+| Current matrix | 620 ms | 100 ms | All five jobs on the first runner |
+| Default audit | 400 ms | 200 ms | Split the database checks |
+| With `--hold-setup` | 500 ms | 100 ms | Move only lint |
+
+The flag requires `--audit`. It caps the sum of setup time across all runners at the setup cost calculated from the supplied matrix and manifest. A faster assignment that exceeds the limit is discarded, even when the search budget is zero. The original matrix is always feasible after a successful validation. Costs are estimates in milliseconds. CI billing units and resource contention are outside this model.
+
+Use `auditWithinSetup(suite, matrix, budget)` from Node.js. Use `audit` to allow additional setup. With the limit enabled, `setupLimitMs` reports that limit and all proofs apply to schedules meeting it. Each search first minimizes the last finish time. After proving a minimum, it spends any remaining nodes trying to minimize setup at that finish. `primaryVisited` counts first-stage nodes. `visited` counts both stages together.
+
+The solver tracks each fixture's minimum number of required copies. For instance, if three jobs can run on AB, AC and BC respectively, a single installation cannot reach all three. Preparing any two runners suffices. To compute the bound, consider the set of still-cold runners. If every runner eligible for a job is cold, at least one must prepare the fixture. Try each such runner and take one plus the minimum remaining count. If one eligible runner is already warm, this job adds no constraint. There are at most 256 sets per fixture across eight runners. The same calculation on each subset counts required setups for jobs confined to that subset.
+
+`activationBound` reports the strongest resulting subset bound. Compare it with the original `lowerBound` and use the larger value. `minSetupMs` gives the smallest total setup if completion time is ignored. A faster finish can require extra installations.
 
 ### Offline verification
 
@@ -69,26 +94,26 @@ The planner tries grouping jobs with the same fixture and eligible runners. It o
 node shardshift.js --self-test
 node test-shards.cjs
 node test-shard-audit.cjs
-node test-shard-audit.cjs ./previous-shardshift.js
+node test-setup.cjs
 ```
 
-Only the final comparison takes a separate, trusted previous module. The prior version used here has SHA-256 `90d26001ce8dd082dd71ea2ef638c2c00edb38b044d6843a472ececca7d0747b`. All durations below are predictions from synthetic inputs. They do not measure actual pipeline latency or planner execution time.
+To reproduce the optional version comparison below, save a trusted copy of [the prior module](https://github.com/39-Null/probeplan-lab/blob/76041299b45464584cff4998e3922e5cd046dd3f/shardshift.js) as `previous-shardshift.js` and run `node test-shard-audit.cjs ./previous-shardshift.js`. Its SHA-256 is `5a8806e68a14bc825c2bbfc6da92fe674e8fb65b2a9b7f9f5a6273d5c8725800`. All durations below are predictions from synthetic inputs. Actual pipeline latency and planner execution time will vary.
 
 The original checks compared 2,000 small workloads against 130,475 assignments and replayed 8,001 schedules. The new audit tests enumerated another 745,795 assignments for 500 small workloads. They reconstructed both timelines in 1,665 audits, rejected 20 invalid matrices and exercised 12 CLI cases.
 
 | Workloads | Search nodes allowed | Earlier finish | Same finish, less setup | Total finish time before → after (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| 500 small | 0 | 14 | 40 | 183,059 → 182,711 |
-| 500 small | 5 | 14 | 39 | 183,035 → 182,687 |
-| 500 small | 150,000 | 0 | 32 | 180,249 → 180,249 |
-| 80 medium | 0 | 22 | 4 | 66,610 → 65,563 |
-| 80 medium | 35,000 | 2 | 2 | 61,760 → 61,660 |
+| 500 small | 0 | 0 | 0 | 182,711 → 182,711 |
+| 500 small | 5 | 2 | 18 | 182,687 → 182,576 |
+| 500 small | 150,000 | 0 | 35 | 180,249 → 180,249 |
+| 80 medium | 0 | 0 | 0 | 65,563 → 65,563 |
+| 80 medium | 35,000 | 17 | 16 | 61,660 → 61,084 |
 
 These are 580 distinct seeded workloads tested at multiple budgets. No completion time increased in these comparisons. The groups of 80 use 16–45 jobs and 3–7 runners. The default budget is 35,000 nodes.
 
-A separate stress case gives four runners eight fixtures costing 1,000 ms each, with 1, 3, 5, 7, 1, 3, 5 and 7 jobs of 100 ms per fixture. The previous solver returned 3,400 ms even at 150,000 nodes. Pairing seven jobs with one and five with three gives each runner eight jobs and two setups. The new seed reaches **2,800 ms** without search, matching the total-work lower bound of 11,200 ms divided by four. This constructed case is excluded from the comparison table.
+A separate stress case gives four runners eight fixtures costing 1,000 ms each, with 1, 3, 5, 7, 1, 3, 5 and 7 jobs of 100 ms per fixture. Pairing seven jobs with one and five with three gives each runner eight jobs and two setups. Both versions reach **2,800 ms** without search, matching the total-work lower bound of 11,200 ms divided by four. This constructed case is excluded from the comparison table.
 
-Open **Compare a current CI matrix** in the schedule editor and choose **Load example suite and matrix** to try the same audit in the browser. Clear the optional field to restore the rotation comparison.
+`test-setup.cjs` enumerates another 300,397 assignments for 771 cases. All 6,939 runs check a replayed assignment and both proof flags against enumeration. With 150,000 nodes, all three modes certify the exact optimum in every case. In 110 cases the setup limit increases the minimum feasible finish. Smaller budgets produce 165 calls that certify only the finish. Use **Load example suite and matrix** for the 700 ms example. Turn off the setup limit and clear the matrix to return to rotation.
 
 ## ProbePlan
 
@@ -167,18 +192,19 @@ node verify.cjs
 node probeplan.js --self-test
 node test-policy.cjs
 node test-shard-audit.cjs
+node test-setup.cjs
 node test-site.cjs
 ```
 
 | Check | Offline result |
 | --- | --- |
 | Small schedules | 2,000 full-budget runs matched enumeration of 130,475 legal assignments |
-| Matrix replay | 8,001 plans checked, 6,810 certified, 1,191 reached the node limit |
+| Matrix replay | 8,001 plans checked, 6,888 certified, 1,113 reached the node limit |
 | Scheduler input and CLI | 57 invalid inputs and 15 command-line scenarios checked |
 | Fixed diagnostic plans | 600 exhaustive comparisons, 600 capped plans and 8 fixed checks passed |
 | Adaptive triage | 1,408 trajectories on 221 inputs, with 201 independent exact comparisons |
 
-`test-site.cjs` uses a simulated document and reads the real site scripts. It checks 25 CLI comparisons and 7 downloads, including both new features. It does not test layout or browser-specific behavior.
+`test-site.cjs` uses a simulated document and reads the real site scripts. It checks 31 CLI comparisons and 10 downloads, including the constrained and unrestricted schedules. It does not test layout or browser-specific behavior.
 
 `verify.cjs` writes the adaptive test summary to `validation.json`. These results describe synthetic tests, with no estimate of real CI time savings. Use an anonymized history and compare against your measured workload.
 

@@ -152,7 +152,7 @@ function loadPage(hash=''){
     while(timers.length)timers.shift()();
     assert.equal(blobs.size,0);stats.downloads++;
   }
-  async function save(mode){
+  async function save(mode,auditFlags=[]){
     if(mode==='probeplan'){
       const enabled=output().signatures.length<=10;
       assert.equal($('tree-save').hidden,!enabled);
@@ -174,7 +174,7 @@ function loadPage(hash=''){
     assert.equal(blob.type,'application/json');
     const stored=JSON.parse(await blob.text());
     if(mode==='shardshift') {
-      assert.deepEqual(stored,cli(mode,data(),['--json']));
+      assert.deepEqual(stored,cli(mode,data(),['--json',...auditFlags]));
       assert.deepEqual(stored.matrix,output());
     } else assert.deepEqual(stored,output());
     while(timers.length) timers.shift()();
@@ -221,6 +221,43 @@ async function main(){
   $('matrix').value='{"include":[]}';$('matrix').fire('input');assert($('view').hidden);
   $('run').click();assert(!$('error').hidden && $('view').hidden);
   $('reset').click();ready('schedule');assert($('decision').hidden);
+
+  // The policy example must agree with the CLI for both modes,
+  // including export, reset, edits, linked tabs and invalid drafts.
+  const cap=$('hold-setup'), auditFile='--audit='+join(site,'policy-matrix.json');
+  assert.equal(cap.getAttribute('type'),'checkbox');
+  $('load-policy').click();
+  assert.equal(cap.checked,true);
+  assert.deepEqual(data(),JSON.parse(load('policy-suite.json')));
+  assert.deepEqual(JSON.parse($('matrix').value),JSON.parse(load('policy-matrix.json')));
+  assert.equal($('metric').textContent,'500 ms');
+  assert.match($('decision').textContent,/limit of 100 ms met/);
+  assert.match($('why').textContent,/least setup/);
+  assert.equal($('command').textContent,'node shardshift.js policy-suite.json --audit=policy-matrix.json --hold-setup --matrix');
+  assert.deepEqual(output(),cli('shardshift',data(),['--matrix',auditFile,'--hold-setup']));
+  await save('shardshift',[auditFile,'--hold-setup']);
+  cap.checked=false;cap.fire('change');
+  assert.equal($('metric').textContent,'400 ms');
+  assert.match($('decision').textContent,/100 ms to 200 ms/);
+  assert.doesNotMatch($('command').textContent,/--hold-setup/);
+  await save('shardshift',[auditFile]);
+  cap.checked=true;cap.fire('change');
+  $('triage-link').click();ready('triage');
+  $('schedule-link').click();
+  assert.equal(cap.checked,true);
+  assert.equal($('metric').textContent,'500 ms');
+  $('matrix').value='';$('matrix').fire('input');
+  $('run').click();
+  assert($('view').hidden&&!$('error').hidden);
+  assert.match($('error').textContent,/current matrix/);
+  $('load-audit').click();
+  assert.equal(cap.checked,false);
+  assert.match($('decision').textContent,/1,000 ms to 500 ms/);
+  $('load-policy').click();
+  $('reset').click();
+  assert.equal(cap.checked,false);
+  assert.equal($('matrix').value,'');
+  ready('schedule');
   bad('{');
   $('reset').click();ready('schedule');stats.recoveries++;
   assert.deepEqual(data(),sample);
@@ -311,4 +348,3 @@ async function main(){
   console.log(JSON.stringify(stats,null,2));
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
-

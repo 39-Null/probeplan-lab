@@ -27,9 +27,14 @@
 <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="100000"></textarea>
 <details id="audit-section">
 <summary>Compare a current CI matrix</summary>
-<label for="matrix">Optional dispatch JSON with an include array. Leave empty to compare with rotation.</label>
+<label for="matrix">Dispatch JSON with an include array. For rotation, clear this field and turn off the limit.</label>
 <textarea id="matrix" spellcheck="false" maxlength="100000" placeholder='{"include":[{"runner":"a","jobs":["build"]}]}'></textarea>
+<label class="hold" for="hold-setup"><input type="checkbox" id="hold-setup" aria-describedby="hold-help" autocomplete="off"> Limit total setup to the current matrix</label>
+<p class="small" id="hold-help">Adds up setup time across all runners. Toggle to recalculate.</p>
+<div class="actions">
 <button id="load-audit" type="button">Load example suite and matrix</button>
+<button id="load-policy" type="button">Try a setup limit</button>
+</div>
 </details>
 <div class="actions"><button class="primary" id="run">Calculate</button><span>Ctrl + Enter</span></div>
 <p class="small">Runs locally. Nothing you enter is sent to a server. Only use synthetic or sanitized input.</p>

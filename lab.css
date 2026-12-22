@@ -53,3 +53,7 @@ footer{border-top:1px solid var(--line);padding:20px 0 36px;font-size:13px}
 #guard-state{margin:12px 0;padding:14px;background:#eff7f3;border-left:3px solid var(--teal);line-height:1.45}
 #guard-help,#guard-log{color:var(--muted);font-size:13px;line-height:1.55}
 #guard-log{padding-left:24px;margin-bottom:0}
+
+#audit-section .hold{display:flex;align-items:flex-start;gap:8px;font-weight:600;color:var(--ink);cursor:pointer;margin-bottom:0}
+#hold-setup{accent-color:var(--teal);margin:3px 0 0;width:16px;height:16px;flex:none}
+#hold-help{margin:4px 0 0 24px}

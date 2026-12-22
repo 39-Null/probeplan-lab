@@ -1,0 +1,38 @@
+{
+  "runners": [
+    "linux-a",
+    "linux-b"
+  ],
+  "fixtures": [
+    {
+      "id": "db",
+      "ms": 100
+    }
+  ],
+  "jobs": [
+    {
+      "id": "users",
+      "ms": 100,
+      "fixture": "db"
+    },
+    {
+      "id": "orders",
+      "ms": 100,
+      "fixture": "db"
+    },
+    {
+      "id": "report",
+      "ms": 100,
+      "fixture": "db"
+    },
+    {
+      "id": "exports",
+      "ms": 100,
+      "fixture": "db"
+    },
+    {
+      "id": "lint",
+      "ms": 120
+    }
+  ]
+}

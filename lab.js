@@ -13,7 +13,7 @@
   const drafts={};
   const labels={
     schedule:['ShardShift / Automation','Split a test run across machines.',
-      'Keep all checks. Share setup costs on each runner and respect machine restrictions. Compare the result with a rotating assignment.',
+      'Keep all checks. Share setup costs on each runner and respect machine restrictions. Compare rotation or your current matrix. Set a limit to avoid extra setup time.',
       'Each job needs an ID and duration. Add a fixture or restrict the runners with “on”.',
       'Schedule jobs','node shardshift.js suite.json --matrix',
       'Use 1–8 equal-speed runners and 1–128 independent jobs, with integer costs in milliseconds. An optional fixture is prepared once per runner. Browser search stops at 35,000 nodes. The matrix lists assigned jobs. Your dispatcher is responsible for running them.'],
@@ -46,13 +46,28 @@
     txt('saving',ms(baseline-cost)+' saved');txt('basis','vs '+ms(baseline)+' '+origin);
     byId('why').replaceChildren();
   }
+  const hold=byId('hold-setup');
+  const policySuite={"runners":["linux-a","linux-b"],"fixtures":[{"id":"db","ms":100}],"jobs":[{"id":"users","ms":100,"fixture":"db"},{"id":"orders","ms":100,"fixture":"db"},{"id":"report","ms":100,"fixture":"db"},{"id":"exports","ms":100,"fixture":"db"},{"id":"lint","ms":120}]};
+  const policyMatrix={"include":[{"runner":"linux-a","jobs":["users","orders","report","exports","lint"]}]};
+  function showCommand(){
+    if(mode!=='schedule')return;
+    const matrix=byId('matrix').value.trim();
+    const demo=input.value===pretty(policySuite)&&matrix===pretty(policyMatrix);
+    const file=demo?'policy-suite.json':'suite.json';
+    const audit=matrix||hold.checked?' --audit='+(demo?'policy-matrix.json':'current.json'):'';
+    txt('command','node shardshift.js '+file+audit+(hold.checked?' --hold-setup':'')+' --matrix');
+  }
   function scheduleView(){
-    const x=result,b=x.lowerBound;
+    const x=result,b=x.lowerBound,forced=x.activationBound;
+    const limited=x.setupLimitMs!==undefined;
     metric(x.finishMs,x.baselineMs,'Last runner finishes',x.current?'current plan':'rotation',x.optimal);
+    if(limited)txt('badge',x.optimal?'Minimum within limit':'Within setup limit');
     if(x.current){
       byId('decision').hidden=false;
       txt('decision',(x.action==='keep'?'Keep this assignment.':'Replacement available.')+
-        ' Total setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.');
+        ' Total setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.'+
+        (limited?' Setup limit of '+ms(x.setupLimitMs)+' met.':
+        x.setupDeltaMs>0?' Limit total setup to avoid this increase.':''));
     }
     table('Dispatch plan',['Runner','Jobs in order','Finish'],x.shards.map(s=>{
       const setup=s.steps.filter(step=>step.kind==='setup');
@@ -62,8 +77,16 @@
     item(byId('why'),'p',b.kind==='capacity'?
       'At least '+ms(b.load)+' of work is restricted to '+b.runners.join(', ')+'. Dividing by '+b.runners.length+' gives a lower bound of '+ms(b.ms)+'.':
       'Job '+b.id+' and its setup require at least '+ms(b.ms)+'.');
-    item(byId('why'),'p',x.optimal?'No faster feasible assignment exists under the supplied assumptions.':
-      'Search stopped before proving optimality. The remaining gap is at most '+ms(x.finishMs-b.ms)+'.');
+    if(forced.ms>b.ms)item(byId('why'),'p','Runner restrictions force at least '+
+      ms(forced.setupMs)+' of setup on '+forced.runners.join(', ')+
+      '. Including that setup raises the lower bound to '+ms(forced.ms)+'.');
+    item(byId('why'),'p',x.optimal?
+      (limited?'No faster assignment fits this setup limit.':'No faster assignment fits this manifest.'):
+      'Search stopped before proving optimality. The remaining gap is at most '+
+        ms(x.finishMs-Math.max(b.ms,forced.ms))+'.');
+    item(byId('why'),'p',x.setupOptimal?
+      'This is also the least setup possible at that finish time.':
+      'A plan with the same finish and less setup may still exist.');
     output=x;
     txt('json-title','CI matrix');txt('output',pretty(x.matrix));txt('download-label','Full schedule and matrix');
   }
@@ -167,12 +190,15 @@
     byId('audit-section').hidden=mode!=='schedule';
     byId('decision').hidden=true;
     const matrix=byId('matrix').value.trim();
+    showCommand();
     try{
       if(input.value.length>100000)throw Error('Use at most 100,000 characters.');
       source=JSON.parse(input.value);
       if(mode==='schedule'){
         if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
-        result=matrix?ShardShift.audit(source,JSON.parse(matrix)):ShardShift.schedule(source);
+        if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
+        const review=hold.checked?ShardShift.auditWithinSetup:ShardShift.audit;
+        result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
         scheduleView();
       }
       else{result=plan(source);triageView();}
@@ -195,16 +221,25 @@
   }
   byId('clear').onclick=()=>{observed='?'.repeat(result.selected.length);observations();};
   byId('run').onclick=render;
-  byId('reset').onclick=()=>{if(mode==='schedule')byId('matrix').value='';input.value=pretty(mode==='schedule'?ShardShift.sample:sample);render();};
+  byId('reset').onclick=()=>{if(mode==='schedule'){byId('matrix').value='';hold.checked=false;}input.value=pretty(mode==='schedule'?ShardShift.sample:sample);render();};
   const matrixInput=byId('matrix');
   function edited(){
+    showCommand();
     resetGuard();
     tree=null;byId('view').hidden=true;txt('badge','Edited');
     txt('error','Run the updated input to see a new result.');byId('error').hidden=false;output=null;
   }
   input.addEventListener('input',edited);
   matrixInput.addEventListener('input',edited);
+  hold.addEventListener('change',render);
+  byId('load-policy').onclick=()=>{
+    input.value=pretty(policySuite);
+    matrixInput.value=pretty(policyMatrix);
+    hold.checked=true;
+    render();
+  };
   byId('load-audit').onclick=()=>{
+    hold.checked=false;
     input.value=pretty({"runners":["linux-a","linux-b","mac"],"fixtures":[{"id":"db","ms":500}],"jobs":[{"id":"accounts","ms":100,"fixture":"db","on":["linux-a","linux-b"]},{"id":"invoices","ms":100,"fixture":"db","on":["linux-b","linux-a"]},{"id":"app","ms":700,"on":["mac"]}]});
     matrixInput.value=pretty({"include":[{"runner":"mac","jobs":["app"]},{"runner":"linux-b","jobs":["invoices"]},{"runner":"linux-a","jobs":["accounts"]}]});
     render();

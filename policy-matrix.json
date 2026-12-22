@@ -1,0 +1,14 @@
+{
+  "include": [
+    {
+      "runner": "linux-a",
+      "jobs": [
+        "users",
+        "orders",
+        "report",
+        "exports",
+        "lint"
+      ]
+    }
+  ]
+}

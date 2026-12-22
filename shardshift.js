@@ -8,7 +8,7 @@
  *
  *   node shardshift.js                      # run the built-in example
  *   node shardshift.js suite.json --matrix  # JSON ready for a CI dispatcher
- *   node shardshift.js suite.json --audit=current.json --json
+ *   node shardshift.js suite.json --audit=current.json --hold-setup --json
  *   node shardshift.js suite.json --audit=- --matrix < current.json
  *   node shardshift.js - --json < suite.json
  *   node shardshift.js suite.json --budget=0    # fast deterministic seed
@@ -177,7 +177,59 @@ const ShardShift=(() => {
     return [...groups.values()];
   }
 
-  function dispatch(source,budget,existing) {
+  // setup[k][S] counts how many cold starts the fixture of order[k]
+  // needs for suffix k..end if S is the set of still-cold runners. Jobs
+  // with a warm eligible runner impose no condition on that set.
+  function bounds(order, data) {
+    const n=data.runners.length, full=(1<<n)-1;
+    const setup=Array(order.length);
+    const first=new Map(), classes=[],suffix=new Map();
+    const codes=new Map([...data.fixtures.keys()].map((id,i)=>[id,i]));
+    // Two runners may exchange their future schedules if their
+    // eligibility, current load and all relevant fixture states match.
+    // Precompute runner equivalence classes for each future suffix.
+    let next=Array(n).fill(0);
+    for(let k=order.length-1;k>=0;k--){
+      const job=order[k], labels=new Map();
+      classes[k]=next=next.map((v,i)=>{
+        const key=2*v+((job.mask>>i)&1);
+        if(!labels.has(key))labels.set(key,labels.size);
+        return labels.get(key);
+      });
+      if(!job.fixture)continue;
+      const id=job.fixture, prev=first.get(id);
+      const counts=prev ? prev.slice() : new Uint8Array(full+1);
+      // If every eligible runner is cold, one of them must be
+      // activated. The alternatives are independent of job duration.
+      for(let s=job.mask;s<=full;s++)if((job.mask&s)===job.mask){
+        let min=n;
+        for(const i of job.eligible)min=Math.min(min,counts[s^(1<<i)]);
+        counts[s]=1+min;
+      }
+      first.set(id,counts);
+      setup[k]=counts;
+      const later=suffix.get(id);
+      job.fixtureWork=(later?.ms||0)+job.ms;
+      job.support=(later?.mask||0)|job.mask;
+      suffix.set(id,{ms:job.fixtureWork,mask:job.support});
+      job.fid=codes.get(id);
+    }
+    // Restrict attention to S: jobs runnable outside it are free to
+    // escape. Others must fit, including all unavoidable cold starts.
+    let bound={ms:0}, minSetupMs=0;
+    for(let s=1;s<=full;s++){
+      let workMs=0,setupMs=0;
+      for(const j of order)if((s&j.mask)===j.mask)workMs+=j.ms;
+      for(const [id,counts] of first)setupMs+=data.fixtures.get(id)*counts[s];
+      const runners=data.runners.filter((_,i)=>s&(1<<i));
+      const ms=Math.ceil((workMs+setupMs)/runners.length);
+      if(ms>bound.ms)bound={ms,runners,workMs,setupMs};
+      if(s===full)minSetupMs=setupMs;
+    }
+    return {setup,full,classes,bound,minSetupMs};
+  }
+
+  function dispatch(source,budget,existing,holdSetup=false) {
     insist(Number.isInteger(budget)&&budget>=0&&budget<=150000,'Expected a node budget from 0 to 150000');
     const data=compile(source);
     const jobs=Array.from(data.jobs.values()),n=data.runners.length;
@@ -191,6 +243,7 @@ const ShardShift=(() => {
     const lowerBound=capacity(data);
     let best=baseline.finishMs,solution=initial;
     let bestWork=baseline.workMs+baseline.setupMs;
+    const workLimit=holdSetup?bestWork:Infinity;
     const loads=Array(n).fill(0);
     const warm=Array.from({length:n},()=>new Set());
     const route=row();
@@ -210,10 +263,10 @@ const ShardShift=(() => {
       return extra;
     }
     // All candidates perform the same jobs. Less total runner work at
-    // equal completion therefore means less setup. Only completion
-    // time is certified: equal-time branches can still be pruned.
+    // equal completion therefore means less setup. Each objective
+    // has a separate flag recording whether it was proved optimal.
     function record(t,work,rows){
-      if(t<best||(t===best&&work<bestWork)){
+      if(work<=workLimit&&(t<best||(t===best&&work<bestWork))){
         best=t;bestWork=work;solution=rows.map(a=>a.slice());
       }
     }
@@ -238,34 +291,97 @@ const ShardShift=(() => {
     seed(bundles(jobs).sort(priority),false);
     const tail=Array(jobs.length+1).fill(0);
     for(let i=jobs.length-1;i>=0;i--)tail[i]=tail[i+1]+order[i].ms;
+    const {setup,full,classes,bound,minSetupMs}=bounds(order,data);
+    const floor=Math.max(lowerBound.ms,bound.ms);
+    const minWork=baseline.workMs+minSetupMs;
+    const cold=new Uint8Array(data.fixtures.size).fill(full);
+    // Two 32-bit words represent up to 64 prepared fixtures exactly.
+    const ready=Array.from({length:n},()=>[0,0]);
+    // The current fixture may be used again much later. Under a tight
+    // setup budget, there may be no room for another paid copy. Give
+    // the remaining jobs all free time on supported warm runners, and
+    // at most the allowed number of copies on cold runners. Ignore
+    // conflicts with other fixtures. Even this must fit the remaining work.
+    function fixtureFits(job,limit,maxCopies){
+      let warmMs=0,coldMs=0,maxMs=0;
+      const mask=cold[job.fid];
+      for(let i=0;i<n;i++)if(job.support&(1<<i)){
+        const free=limit-loads[i];
+        if(mask&(1<<i)){
+          const room=Math.max(0,free-job.setup);
+          coldMs+=room;
+          if(room>maxMs)maxMs=room;
+        }else warmMs+=free;
+      }
+      return warmMs+Math.min(coldMs,maxMs*maxCopies)>=job.fixtureWork;
+    }
     let visited=0,cut=false;
-    function visit(k,spent,peak) {
-      if(peak>=best||best===lowerBound.ms||cut)return;
-      // A strictly better integer schedule can spend at most best-1
-      // on every runner. Ignoring future setups makes the test optimistic.
-      if(spent+tail[k]>(best-1)*n)return;
+    // Stage 1 only pursues strictly earlier finishes. After proving
+    // completion optimal, spend leftover nodes on the setup tie-break.
+    function visit(k,spent,peak,pending,tie) {
+      const limit=best-(tie?0:1);
+      if(cut||peak>limit||(!tie&&best===floor))return;
+      const required=spent+tail[k]+pending;
+      const budgetMs=Math.min(limit*n,workLimit,tie?bestWork-1:Infinity);
+      if(required>budgetMs)return;
       if(k===order.length){record(peak,spent,route);return;}
+      const next=order[k];
+      if(next.fixture&&next.fixtureWork>next.ms){
+        const copies=setup[k][cold[next.fid]]+Math.floor((budgetMs-required)/next.setup);
+        if(!fixtureFits(next,limit,Math.min(n,copies)))return;
+      }
       if(visited>=budget){cut=true;return;}
       visited++;
-      const job=order[k];
-      for(const i of choices(job)){
-        if(cut||best===lowerBound.ms)break;
-        if(loads[i]+quote(i,job)>=best)continue;
+      const job=order[k],classOf=classes[k];
+      const options=choices(job);
+      target:for(let p=0;p<options.length;p++){
+        if(cut||(tie?bestWork===minWork:best===floor))break;
+        const i=options[p];
+        if(loads[i]+quote(i,job)>best-(tie?0:1))continue;
+        // Swapping two equivalent runners in the remaining assignment
+        // gives the same costs. Keep the first representative.
+        for(let q=0;q<p;q++){
+          const t=options[q];
+          if(classOf[t]===classOf[i]&&loads[t]===loads[i]&&
+            ready[t][0]===ready[i][0]&&ready[t][1]===ready[i][1])continue target;
+        }
         const alreadyWarm=warm[i].has(job.fixture),cost=put(i,job);
-        visit(k+1,spent+cost,Math.max(peak,loads[i]));
+        const activate=job.fixture&&!alreadyWarm;
+        const f=job.fid;
+        let residual=pending;
+        if(activate){
+          const s=cold[f];
+          cold[f]=s^(1<<i);
+          // The chosen job is now satisfiable by a warm runner.
+          // Thus its constraint may be left in the suffix table.
+          residual-=(setup[k][s]-setup[k][cold[f]])*job.setup;
+          ready[i][f>>5]^=1<<(f&31);
+        }
+        visit(k+1,spent+cost,Math.max(peak,loads[i]),residual,tie);
         loads[i]-=cost;route[i].pop();
         if(!alreadyWarm)warm[i].delete(job.fixture);
+        if(activate){
+          cold[f]|=1<<i;
+          ready[i][f>>5]^=1<<(f&31);
+        }
       }
     }
-    visit(0,0,0);
+    visit(0,0,0,minSetupMs,false);
+    const primaryVisited=visited, optimal=!cut||best===floor;
+    if(optimal&&bestWork>minWork){
+      cut=false;
+      visit(0,0,0,minSetupMs,true);
+    }
+    const setupOptimal=optimal&&(!cut||bestWork===minWork);
     const result=replay(source,solution);
-    insist(result.finishMs===best&&best>=lowerBound.ms&&
+    insist(result.finishMs===best&&best>=floor&&bestWork>=minWork&&bestWork<=workLimit&&
       bestWork===result.workMs+result.setupMs,'Internal certificate mismatch');
     const answer={...result,baselineMs:baseline.finishMs,savedMs:baseline.finishMs-best,
-      lowerBound,optimal:!cut||best===lowerBound.ms,visited,
+      lowerBound,activationBound:bound,minSetupMs,optimal,setupOptimal,visited,primaryVisited,
       // Omit empty runners so dispatch never creates a no-op job.
       matrix:{include:result.shards.filter(s=>s.jobs.length).map(s=>({runner:s.runner,jobs:s.jobs}))}};
     if(existing){
+      if(holdSetup)answer.setupLimitMs=baseline.setupMs;
       answer.current=baseline;
       answer.setupDeltaMs=result.setupMs-baseline.setupMs;
       answer.action=answer.savedMs>0||answer.setupDeltaMs<0?'replace':'keep';
@@ -281,11 +397,19 @@ const ShardShift=(() => {
     return dispatch(source,budget,readMatrix(source,matrix));
   }
 
+  function auditWithinSetup(source,matrix,budget=35000) {
+    return dispatch(source,budget,readMatrix(source,matrix),true);
+  }
+
   function format(x){
     const rows=['ShardShift / '+(x.optimal?'minimum verified':'feasible, search budget reached'),
       'Completion: '+x.baselineMs+' -> '+x.finishMs+' ms ('+x.savedMs+
         ' ms saved vs '+(x.current?'supplied matrix':'eligible rotation')+')',
       'Work: '+x.workMs+' ms | cold starts: '+x.setupMs+' ms | lower bound: '+x.lowerBound.ms+' ms'];
+    rows.push('Minimum forced setup: '+x.minSetupMs+' ms | best completion bound: '+
+      Math.max(x.lowerBound.ms,x.activationBound.ms)+' ms | setup at minimum finish: '+
+      (x.setupOptimal?'minimum verified':'not certified'));
+    if(x.setupLimitMs!==undefined)rows.push('Total setup limit: '+x.setupLimitMs+' ms (both proofs respect this limit)');
     if(x.current)rows.push('Decision: '+x.action+' | cold starts: '+x.current.setupMs+' -> '+x.setupMs+
       ' ms | remaining completion gap at most '+x.gapUpperBoundMs+' ms');
     for(const s of x.shards){
@@ -320,17 +444,20 @@ const ShardShift=(() => {
       console.log('node shardshift.js [suite.json|-] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js suite.json --audit=current.json [--json|--matrix] [--budget=N]\n'+
         'Use - for one input. Audit verifies {include:[{runner,jobs}]} and keeps a better existing plan.\n'+
+        'Add --hold-setup to --audit to cap setup at the current total. Both proofs then apply within this limit.\n'+
         'Use --json to compare timelines or --matrix for a dispatchable result.\n'+
         'Use --self-test for offline checks. Omit the file for a complete example. Invalid input exits 2.');
       return;
     }
     if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
-    let path,mode='text',budget,matrixPath;
+    let path,mode='text',budget,matrixPath,holdSetup=false;
     for(const arg of args){
       if(arg==='--json'||arg==='--matrix'){
         insist(mode==='text','Select one output format');mode=arg.slice(2);
       }else if(/^--budget=[0-9]+$/.test(arg)){
         insist(budget===undefined,'Duplicate budget');budget=Number(arg.slice(9));
+      }else if(arg==='--hold-setup'){
+        insist(!holdSetup,'Duplicate setup limit');holdSetup=true;
       }else if(arg.startsWith('--audit=')){
         insist(matrixPath===undefined,'Duplicate audit path');
         matrixPath=arg.slice(8);
@@ -339,15 +466,17 @@ const ShardShift=(() => {
         insist(!arg.startsWith('--')&&path===undefined,'See --help for usage');path=arg;
       }
     }
+    insist(!holdSetup||matrixPath!==undefined,'A setup limit requires --audit');
     if(matrixPath!==undefined){
       insist(path!==undefined,'Audit requires an explicit suite file or -');
       insist(path!=='-'||matrixPath!=='-','Only one input can come from stdin');
     }
     const input=path===undefined?sample:readJSON(path);
-    const x=matrixPath===undefined?schedule(input,budget):audit(input,readJSON(matrixPath),budget);
+    const review=holdSetup?auditWithinSetup:audit;
+    const x=matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
     console.log(mode==='text'?format(x):JSON.stringify(mode==='matrix'?x.matrix:x,null,2));
   }
-  return {sample,schedule,replay,audit,format,selfTest,main};
+  return {sample,schedule,replay,audit,auditWithinSetup,format,selfTest,main};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=ShardShift;
 if((typeof module==='undefined'&&typeof document==='undefined')||
