@@ -136,15 +136,25 @@
     if(x.cases.length)item(t,'p','Compatible with '+x.cases.join(' / ')+'.');
     output={...result,triage:x};txt('output',pretty(output));
   }
-  let safePlan=null, log=[], diagnosis=null;
+  let safePlan=null, fastPlan=null, log=[], diagnosis=null;
   function resetGuard(){
-    safePlan=null;log=[];diagnosis=null;
+    safePlan=null;fastPlan=null;log=[];diagnosis=null;
+    txt('guard-fast','Prefer shorter clean runs');
+    txt('guard-compare','');
     byId('guard').hidden=true;byId('guard').open=false;
     byId('guard-state').replaceChildren();byId('guard-log').replaceChildren();
   }
   function showGuard(){
     if(!safePlan)return;
-    diagnosis=safePlan.step(log);
+    diagnosis=(fastPlan||safePlan).step(log);
+    const stats=diagnosis.tieBreak;
+    const summary=stats?.caseCount
+      ? 'Clean-run preference on. Mean remaining cost '+ms(stats.meanMs)+
+        ' over '+stats.caseCount+' '+stats.prior+
+        ', equally weighted with no further errors. The worst-case limit stays optimal.'
+      : '';
+    txt('guard-compare',summary);
+    txt('guard-fast',fastPlan?'Use original tie order':'Prefer shorter clean runs');
     const {next,elapsedMs,possible,worstRemainingMs}=diagnosis;
     const s=byId('guard-state'),history=byId('guard-log');
     s.replaceChildren();history.replaceChildren();
@@ -161,6 +171,11 @@
     for(const name of ['pass','fail'])byId('guard-'+name).disabled=!next;
     byId('guard-undo').disabled=!log.length;
   }
+  byId('guard-fast').onclick=()=>{
+    if(!safePlan)return;
+    fastPlan=fastPlan?null:oneErrorPlanner(source,{preferClean:true});
+    showGuard();
+  };
   byId('guard-copy').onclick=()=>{
     if(!safePlan)return;
     log=result.selected.flatMap((probe,i)=>observed[i]==='?'?[]:[{probe,outcome:observed[i]}]);

@@ -259,6 +259,29 @@ console.log(result.next, result.possible);
 
 The fault must stay fixed. A missing case, a drift in timings, repeatable flakiness or multiple incorrect readings can invalidate the answer. Use this to investigate a problem. Keep normal release checks.
 
+### Prefer shorter clean runs
+
+Open **Check for one unreliable reading** and choose **Prefer shorter clean runs**. Switch back with **Use original tie order**. Switching keeps the test names and readings already recorded, including results copied from the checklist. The next recommended test may change. The browser's saved session includes the new mode under `result.tieBreak` when it is active.
+
+```sh
+node probeplan.js --guard-fast
+node probeplan.js --guard-fast=P
+node probeplan.js history.json --guard-fast
+node test-clean.cjs
+```
+
+The built-in example now begins with **receipt count**. Both modes allow at most 510 ms for the whole session. For six equally likely incidents and no mistakes, the average drops from 371.67 to 368.33 ms. Keep the same flag when appending P and F because short transcripts omit the test names. For named logs, use `oneErrorPlanner(history, {preferClean:true}).step(readings)`. A log can describe a different test order.
+
+Both modes minimize the longest possible continuation after every reading, even when resuming from a log. In the new mode, ties go to the strategy with the lowest mean remaining cost when tests report truthfully. Every named case with no contradiction gets equal weight, including cases with identical signatures. If every remaining case has one contradiction, they have all used their error allowance and the mean covers those cases. A branch reachable only through a new error contributes to the worst-case limit and contributes zero to the clean mean. These assumptions explain the calculation. They do not estimate your incident frequencies.
+
+| Matched inputs | Histories with a smaller clean mean | Original clean mean | New clean mean |
+| --- | ---: | ---: | ---: |
+| 1,000 seeded synthetic histories | 692 | 696.19 ms | 681.69 ms |
+| 56 dispatch audits, priced at 50 ms each | 1 of 1 | 250 ms | 200 ms |
+| Same audits with 160 sets of illustrative costs | 20 | 212.50 ms | 210 ms |
+
+Means in this table are pooled across named cases. The other histories tied. The audit example still allows at most 300 ms after a single bad reading. An independent counter-based solver checks 14,502 states. The replay covers 7,812 clean paths and 37,665 single-error paths. To compare against an older copy, supply its path as the argument to `node test-clean.cjs`. By default it compares both modes in the current release. All costs are modeled serial durations.
+
 ### Why the bound holds
 
 Group cases with identical full signatures. For up to ten groups, the planner tracks which have never disagreed and which have disagreed once. On each observation a first conflict moves a group into the second set. A second conflict removes it. The remaining possibilities depend only on these sets. The best worst-case cost is the minimum over tests of test cost plus the larger cost of the two resulting states. A test that agrees across all remaining groups would leave one branch unchanged and cannot improve the guarantee. Every other test decreases twice the number of untouched groups plus the number of groups with one disagreement. This limits a fresh session to 19 readings. There are at most 3¹⁰ states. The ordinary planner is still available for larger histories.

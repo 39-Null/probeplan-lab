@@ -9,6 +9,7 @@
  *
  *   node probeplan.js --policy        # bounded worst-case decision tree
  *   node probeplan.js --budget=4       # feasible even at intermediate limits
+ *   node probeplan.js --guard-fast   # minimum clean mean among minimax continuations
  *   node probeplan.js --self-test
  *   node probeplan.js --observe       # choose the next test
  *   node probeplan.js --observe=P??   # update with known outcomes
@@ -370,7 +371,8 @@ function auditPolicy(data,answer) {
 
 // Compile a policy that can correct one unreliable reading. A historical
 // fingerprint must be complete; the fault itself cannot change mid-session.
-function oneErrorPlanner(data) {
+function oneErrorPlanner(data,{preferClean=false}={}) {
+  requireInput(typeof preferClean==='boolean','preferClean must be true or false');
   const {names,tests}=normalize(data);
   const groups=new Map();
   names.forEach((name,i)=>{
@@ -395,26 +397,43 @@ function oneErrorPlanner(data) {
   }
   const probes=[...cheapest.values()].sort((a,b)=>a.ms-b.ms||a.index-b.index);
   const memo=new Map();
+  // Count cases rather than bit patterns: two indistinguishable incidents
+  // still count twice when estimating the mean over named incidents.
+  const counts=new Uint8Array(1<<n);
+  if(preferClean)for(let m=1;m<=full;m++){
+    const bit=m&-m;
+    counts[m]=counts[m^bit]+classes[31-Math.clz32(bit)].cases.length;
+  }
   // clean: no disagreement yet. spent: exactly one. A further conflict
   // eliminates a spent group. Given the matching mask m, children are
   // (clean & m, (spent & m) | (clean & ~m)).
   function solve(clean,spent){
     const live=clean|spent;
-    if(!(live&(live-1)))return {cost:0};
+    if(!(live&(live-1)))return {cost:0,sum:0};
     const key=(clean<<n)|spent;
     if(memo.has(key))return memo.get(key);
-    let best={cost:Infinity};
+    let best={cost:Infinity,sum:Infinity};
     for(const t of probes){
-      if(t.ms>=best.cost)break;
+      if(t.ms>best.cost||(!preferClean&&t.ms===best.cost))break;
       const f=t.fails;
       // A constant answer has a branch that leaves the state unchanged.
       // A split strictly decreases 2*|clean| + |spent| on both branches.
       if(!(live&f)||!(live&~f))continue;
-      const pass=solve(clean&~f,(spent&~f)|(clean&f)).cost;
-      if(t.ms+pass>=best.cost)continue;
-      const fail=solve(clean&f,(spent&f)|(clean&~f)).cost;
+      const left=solve(clean&~f,(spent&~f)|(clean&f));
+      if(t.ms+left.cost>best.cost||(!preferClean&&t.ms+left.cost===best.cost))continue;
+      const right=solve(clean&f,(spent&f)|(clean&~f));
+      const pass=left.cost,fail=right.cost;
       const cost=t.ms+Math.max(pass,fail);
-      if(cost<best.cost)best={cost,t,pass,fail};
+      if(cost>best.cost)continue;
+
+      // The deadline is optimal at *every* continuation, including after
+      // an off-plan reading. Among equal deadlines prefer shorter honest
+      // paths. If no clean case survives, every remaining case has used
+      // its one error. A branch entered only by an error has zero clean
+      // mass and must not contribute its fallback sum to the parent.
+      const sum=preferClean ? t.ms*counts[clean||spent]+
+        (!clean||(clean&~f)?left.sum:0)+(!clean||(clean&f)?right.sum:0) : 0;
+      if(cost<best.cost||sum<best.sum)best={cost,t,pass,fail,sum};
     }
     if(!best.t)throw Error('No separating test for distinct histories');
     memo.set(key,best);return best;
@@ -437,10 +456,15 @@ function oneErrorPlanner(data) {
     classes.forEach((g,i)=>{
       if((clean|spent)&(1<<i))possible.push({cases:[...g.cases],conflictAt:mismatch[i]});
     });
-    const {cost,t,pass,fail}=solve(clean,spent);
+    const {cost,t,pass,fail,sum}=solve(clean,spent);
+    const count=counts[clean||spent];
     return {
       status:t?'test':possible.length?'identified':'inconsistent',
       possible, elapsedMs, worstRemainingMs:possible.length?cost:null,
+      ...(preferClean?{tieBreak:{
+        mode:'prefer-clean', caseCount:count, prior:clean?'consistent cases':'one-conflict cases',
+        totalMs:count?sum:null, meanMs:count?sum/count:null
+      }}:{}),
       next:t?{probe:t.probe,ms:t.ms,afterPassMs:pass,afterFailMs:fail}:null
     };
   }
@@ -481,20 +505,24 @@ function main(args) {
       'F = failed, P = passed, ? = unknown, in the fixed plan order. Use --observe to begin.\n'+
       'Input: {"cases":["ok","fault"],"probes":[{"name":"unit","ms":9,"fails":["fault"]}]}\n'+
       'Use --guard or --guard=PF... to tolerate one incorrect reading (up to 10 histories).\n'+
+      'Use --guard-fast[=PF...] to prefer shorter clean runs at the same worst-case limit.\n'+
+      'Keep the same mode when replaying outcomes. Named logs may be reused in either mode.\n'+
       'Use --policy alone to export a JSON tree over all probes (up to 10 signatures).\n'+
       'Use --budget=0..200000 to limit fixed search nodes. Try --self-test for built-in checks.\n'+
       'Supply deterministic outcomes only. Planned costs do not measure real elapsed time.');
     return;
   }
   if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
-  const guard=args.filter(x=>x==='--guard'||x.startsWith('--guard='));
+  const guard=args.filter(x=>/^--guard(?:-fast)?(?:=|$)/.test(x));
   if(guard.length){
     const paths=args.filter(x=>x!==guard[0]);
     requireInput(guard.length===1&&paths.length<=1&&!paths[0]?.startsWith('--'),
-      'Use [history.json|-] --guard[=PF...] alone');
+      'Use [history.json|-] with either --guard[=PF...] or --guard-fast[=PF...] alone');
     const input=paths.length?JSON.parse(require('node:fs').readFileSync(paths[0]==='-'?0:paths[0],'utf8').replace(/^\uFEFF/,'')):sample;
-    const path=guard[0]==='--guard'?'':guard[0].slice(8);
-    console.log(JSON.stringify(oneErrorPlanner(input).follow(path),null,2));return;
+    const mode=guard[0].split('=')[0];
+    const path=guard[0].slice(mode.length+1);
+    requireInput(guard[0]===mode||guard[0].startsWith(mode+'='),'Malformed guard flag');
+    console.log(JSON.stringify(oneErrorPlanner(input,{preferClean:mode==='--guard-fast'}).follow(path),null,2));return;
   }
   const limits=args.filter(x=>/^--budget=[0-9]+$/.test(x));
   const exportTree=args.includes('--policy');

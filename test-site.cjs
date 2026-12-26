@@ -304,6 +304,13 @@ async function main(){
     assert.match($('guard-state').textContent,/510 ms/);
     $('guard-copy').click();
     assert.equal($('guard-log').children.length,3);
+    const logBefore=$('guard-log').textContent;
+    $('guard-fast').click();
+    assert.equal($('guard-log').textContent,logBefore);
+    assert.match($('guard-compare').textContent,/Clean-run preference on/);
+    $('guard-fast').click();
+    assert.equal($('guard-compare').textContent,'');
+    assert.equal($('guard-log').textContent,logBefore);
     $('guard-reset').click();
     assert.equal($('guard-log').children.length,0);
     $('guard-fail').click();$('guard-undo').click();
@@ -324,6 +331,15 @@ async function main(){
     return replay;
   }
   await guardedSave(guarded());
+  $('guard-reset').click();$('guard-fast').click();
+  const fast=require('./probeplan.js').oneErrorPlanner(data(),{preferClean:true});
+  assert($('guard-state').textContent.includes(fast.follow('').next.probe));
+  $('guard-pass').click();
+  const one=cli('probeplan',data(),['--guard-fast=P']);
+  assert.deepEqual(one,fast.follow('P'));
+  await guardedSave(one);
+  $('guard-fast').click();
+  $('guard-reset').click();
   pick('F??','match');
   await save('probeplan');
   $('clear').click();assert.equal(output().triage.partial,'???');
