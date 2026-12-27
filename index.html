@@ -26,8 +26,9 @@
 <label for="input" id="spec"></label>
 <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="100000"></textarea>
 <div id="partial-section" hidden>
+<button type="button" id="load-runs">Try repeated Node.js runs</button>
 <button type="button" id="load-partial">Try a history with skipped checks</button>
-<p class="small">Import explicit results when a build stopped early. Missing checks keep both outcomes open.</p>
+<p class="small">Paste a history from <code>--collect</code> or enter explicit results. Skips and disagreements stay unknown. Use only sanitized test names.</p>
 </div>
 <div id="recovery-section" hidden>
 <button type="button" id="load-queue">Replay a live queue</button>

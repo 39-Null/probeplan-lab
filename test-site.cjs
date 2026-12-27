@@ -118,7 +118,7 @@ function loadPage(hash=''){
     assert.equal($('observations').hidden,mode!=='triage');
     assert.equal($('audit-section').hidden,mode!=='schedule');
     assert.match($('metric').textContent,/ ms$/);
-    assert.equal($('table').querySelectorAll('table').length,1);
+    assert.equal($('table').querySelectorAll('table').length,output().capture?.conflicts.length?2:1);
     assert($('why').textContent.length>0);
     if(mode==='schedule'){
       assert.match($('command').textContent,/shardshift\.js/);
@@ -421,6 +421,20 @@ async function main(){
   await save('probeplan');
 
   assert(!$('partial-section').hidden);
+  $('load-runs').click();ready('triage');
+  assert.equal(output().capture.runs,4);
+  assert.equal(output().capture.conflicts.length,1);
+  assert.equal(output().evidence.missing,2);
+  assert.equal(output().costMs,10);
+  assert.equal(output().fullMs,27);
+  assert.equal($('decision').hidden,false);
+  assert.match($('table').textContent,/Conflicting readings/);
+  assert.match($('command').textContent,/--collect/);
+  pick('PF','match');
+  assert.deepEqual(output().triage.cases,['missing']);
+  await save('probeplan');
+  $('clear').click();ready('triage');
+  bad(JSON.stringify({...data(),results:[]}));
   $('load-partial').click();ready('triage');
   assert($('tree').hidden&&$('guard').hidden);
   assert.equal(output().evidence.missing,4);

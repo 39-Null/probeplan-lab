@@ -292,7 +292,18 @@
     if(x.mode==='partial'){
       txt('command','node probeplan.js partial.json --partial');
       txt('limits','Missing records and skips remain unknown. This mode assumes truthful readings. A full run can reveal more evidence.');
+      if(x.capture){
+        const a=x.capture;
+        txt('command','node probeplan.js --collect clean=first.json clean=retry.json broken=fault.json > history.json');
+        txt('limits','Collect Node 24 reports with --test-reporter=./probeplan.js and --test-reporter-destination=first.json. Repeat for each run. Paste history.json above or use node probeplan.js history.json --partial.');
+        txt('decision',a.runs+' runs · '+a.readings+' readings · '+a.skipped+' skipped or pending · '+a.conflicts.length+' conflicts treated as unknown. Planned costs use the upper median of recorded durations.');
+        byId('decision').hidden=false;
+
+        if(a.omitted.length)item(byId('why'),'p','No completed readings for '+a.omitted.join(', '));
+      }
       table('Recorded outcomes',['Case','Selected checks'],x.signatures.map(g=>[g.name,g.signature||'None']));
+      if(x.capture?.conflicts.length)table('Conflicting readings',['Case','Check','Pass','Fail'],
+        x.capture.conflicts.map(c=>[c.case,c.probe,String(c.pass),String(c.fail)]),true);
       item(byId('why'),'p',x.evidence.missing+' missing outcomes. ? means no result. The plan preserves all '+x.distinctPairs+' confirmed pair distinctions.');
       item(byId('why'),'p',x.unresolved.length+' pairs have no confirmed split in the full history. The JSON lists every such pair.');
       for(const pair of x.unresolved.slice(0,8))item(byId('why'),'p',pair.join(' / '));
@@ -352,7 +363,7 @@
         }else result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
         scheduleView();
       }
-      else{result=source && Object.hasOwn(source,'results')?partialPlan(source):plan(source);triageView();}
+      else{result=source && (Object.hasOwn(source,'results')||Object.hasOwn(source,'runs'))?recordedPlan(source):plan(source);triageView();}
       byId('view').hidden=false;
     }catch(e){
       output=null;byId('view').hidden=true;txt('badge','Check input');
@@ -383,6 +394,7 @@
   input.addEventListener('input',edited);
   matrixInput.addEventListener('input',edited);
   hold.addEventListener('change',render);
+  byId('load-runs').onclick=()=>{input.value=pretty(retryExample);render();};
   byId('load-partial').onclick=()=>{input.value=pretty(partialExample);render();};
   byId('load-queue').onclick=()=>{
     input.value=pretty(queueDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();

@@ -4,7 +4,7 @@
 
 Two small tools for different moments in a build. Use ShardShift to dispatch **every** check. After a failure, use ProbePlan to decide which diagnostic check to rerun first.
 
-Open `index.html` in a modern browser or run the commands below with Node.js 18+. No installation or network connection is necessary after downloading the files. Both interfaces run the same solvers. All examples use synthetic durations in milliseconds. The tools plan work and never run commands named in the input.
+Open `index.html` in a modern browser or use Node.js 18+ for planning and Node.js 24 for test capture. No installation or network connection is necessary after downloading the files. Both interfaces run the same solvers. All examples use synthetic durations in milliseconds. The tools plan work and never run commands named in the input.
 
 ## ShardShift
 
@@ -285,6 +285,35 @@ Inspect the full output first. Time starts at the recovery barrier. It excludes 
 Use `node resume-audit.cjs` for an independent check. The test enumerates 52,710 assignments for small examples and verifies both optimization objectives. It also rejects invalid histories and checks bounded searches. These are simulations. Actual job durations can change, and optimality applies only to the supplied costs. A longest-job-first queue is a useful alternative when setup is negligible.
 
 ## ProbePlan
+
+### Capture a failing Node test run
+
+When a retry passes, keeping only the last CI run can hide a real difference between two incidents. ProbePlan can read the test runner's ordered events directly. It stores the measured duration, outcome and nested name of each leaf check. A disagreement in repeat runs stays visible in the result and cannot count as a difference between cases.
+
+**Try it offline.** Select **Triage → Try repeated Node.js runs**. A clean build passed and then failed the replay check. An expired session skipped lookup. Compare the two tables to see which checks still separate the three histories. The sample selects renew and open, with a combined cost of 10 ms out of 27 ms. Mark renew **Pass** and open **Fail** to isolate the missing-session history. The demo times are illustrative.
+
+**Use your own suite.** Use Node 24 in a CommonJS project. Put the downloaded `probeplan.js` beside your suite. If your project uses ES modules, save this file as `probeplan.cjs` and use that extension throughout. Start with a known good build, then repeat against a known incident using the same tests and environment. Keep the original CI exit status and normal test output. A failed test run should still fail CI.
+
+~~~sh
+node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./probeplan.js --test-reporter-destination=first.json suite.test.cjs
+~~~
+
+Change the destination to `retry.json` for the clean rerun and `fault.json` for the incident. Use one history label per known condition, repeating it for independent attempts.
+
+~~~sh
+node probeplan.js --collect clean=first.json clean=retry.json broken=fault.json > history.json
+node probeplan.js history.json --partial
+~~~
+
+Paste the contents of history.json into **Triage** for an interactive investigation. To use the CLI instead, append observed results in the printed check order, for example `--partial=PF` for two checks. Use `?` for a test you have not rerun. Confirm a candidate with a full run. The tool compares known histories and cannot establish causation.
+
+- Each check needs a unique, consistent name across files. Nested labels join with ` > `. Use static names without that delimiter or private values. Never publish reports containing sensitive test titles. ProbePlan does not run commands from history files.
+- Skips and todos provide no reading. A missing reading leaves both outcomes possible. Opposite readings for the same check under the same label also leave it unknown, even if one result is more frequent. Rename changed tests or start a new history if the meaning changed.
+- ProbePlan ignores suite summaries, parent tests and infrastructure failures. Check the original job log separately for setup errors. A truncated stream cannot produce a complete report. Use ordinary leaf tests with assertions inside the leaf body. A single observation cannot establish repeatability.
+- Each duration is rounded up to whole milliseconds with a minimum of one. Costs use the upper median over completed readings. Setup, parallelism, cold starts and contention can make elapsed time quite different. Use the reported costs to compare serial plans only.
+- Limits are 2–80 reports, 2–40 histories and 120 unique checks. Each input report must be at most 200 KB. The web form accepts up to 100,000 characters. Use the CLI for larger histories.
+- Run `node test-node-capture.cjs` on Node 24 to reproduce the example pipeline. The test launches nine Node test runs against generated ShardShift configurations. Some fail as intended. It checks all 63 dispatch outcomes, captures 18 skipped or pending results and one conflicting observation, then replays all eight configurations through the CLI. All 28 pairs remain distinguishable. The replay uses constructed faults and real runner events.
+
 
 ### Recover evidence from incomplete CI histories
 

@@ -594,6 +594,125 @@ function matchPartial(plan, partial='?'.repeat(plan.selected.length)){
   return {...result,status:'ambiguous',action:'No remaining check guarantees a split. Recover missing historical results or investigate manually'};
 }
 
+// A Node test reporter and a conservative importer. Only a complete stream
+// produces a report. Store labels and measurements, never diagnostics or paths.
+async function* nodeReport(events){
+  const rows=[], stack=[], names=new Set();
+  let complete=false, ignored=0;
+  for await (const {type,data:d} of events){
+    if(type==='test:summary' && !d.file){complete=true;continue;}
+    if(!['test:start','test:pass','test:fail'].includes(type))continue;
+    requireInput(!complete && Number.isInteger(d.nesting) && d.nesting>=0,'Bad event order');
+    if(type==='test:start'){
+      requireInput(d.nesting===stack.length,'Missing parent');
+      if(stack.length)stack[stack.length-1].parent=true;
+      stack.push({name:d.name,parent:false});
+      continue;
+    }
+    const end=stack.pop();
+    requireInput(end && stack.length===d.nesting && d.name===end.name,'Unbalanced test stream');
+    if(end.parent || d.details?.type!=='test' || d.details?.error?.exitCode!==undefined){ignored++;continue;}
+    // A file-level failure, cancellation or interrupted setup is not an
+    // observed assertion. Do not turn a filename or stale value into a probe.
+    if(type==='test:fail' && !d.todo && !d.skip &&
+       d.details.error?.failureType!=='testCodeFailure'){ignored++;continue;}
+    const path=stack.map(x=>x.name).concat(d.name);
+    requireInput(path.every(x=>typeof x==='string' && x.trim()===x && x && !/(^| )>( |$)/.test(x)),
+      'Use non-empty labels without the path separator');
+    const name=path.join(' > ');
+    labels([name],'probe',1);
+    requireInput(!names.has(name),'Duplicate test path. Give each leaf a unique name');
+    names.add(name);
+    const elapsed=d.details.duration_ms;
+    requireInput(Number.isFinite(elapsed) && elapsed>=0 && elapsed<=1e9,'Invalid timing');
+    rows.push({name,ms:Math.max(1,Math.ceil(elapsed)),
+      outcome:d.skip || d.todo?'skip':type==='test:pass'?'pass':'fail'});
+  }
+  requireInput(complete && stack.length===0 && rows.length,'Incomplete or empty Node test stream');
+  labels(rows.map(x=>x.name),'probe',120);
+  yield JSON.stringify({format:'probeplan-node-1',ignored,rows})+'\n';
+}
+
+function importRuns(data){
+  requireInput(data && Object.keys(data).length===1 &&
+    Array.isArray(data.runs) && data.runs.length>=2 && data.runs.length<=80,
+    'Use a runs array with 2 to 80 reports');
+  const names=new Map(), times=new Map();
+  let skipped=0,ignored=0,readings=0;
+  for(const run of data.runs){
+    const id=run?.label, report=run?.report;
+    labels([id],'case',1);
+    requireInput(report?.format==='probeplan-node-1' && Array.isArray(report.rows) &&
+      Number.isSafeInteger(report.ignored) && report.ignored>=0 && report.ignored<=1e7,
+      'Expected a complete ProbePlan Node report');
+    labels(report.rows.map(r=>r?.name),'probe',120);
+    ignored+=report.ignored;
+    if(!names.has(id))names.set(id,new Map());
+    const cells=names.get(id);
+    for(const row of report.rows){
+      const {name,ms,outcome}=row;
+      requireInput(['pass','fail','skip'].includes(outcome) &&
+        Number.isSafeInteger(ms) && ms>=1 && ms<=1e9,'Invalid measurement');
+      if(!times.has(name))times.set(name,[]);
+      if(outcome==='skip'){skipped++;continue;}
+      readings++;
+      times.get(name).push(ms);
+      if(!cells.has(name))cells.set(name,{pass:0,fail:0});
+      cells.get(name)[outcome]++;
+    }
+  }
+  const cases=[...names.keys()].sort();
+  labels(cases,'case',40);
+  requireInput(cases.length>=2,'Use at least two different history labels');
+  const probes=[],results=[],conflicts=[],omitted=[];
+  const columns=[...times.keys()].sort();
+  labels(columns,'probe',120);
+  for(const name of columns){
+    const values=times.get(name).sort((a,b)=>a-b);
+    if(!values.length){omitted.push(name);continue;}
+    // Upper median of completed readings. Time includes conflicted runs.
+    probes.push({name,ms:values[Math.floor(values.length/2)]});
+    for(const id of cases){
+      const cell=names.get(id).get(name);
+      if(!cell)continue;
+      if(cell.pass && cell.fail){conflicts.push({case:id,probe:name,...cell});continue;}
+      results.push({case:id,probe:name,outcome:cell.pass?'pass':'fail'});
+    }
+  }
+  requireInput(probes.length,'No completed checks');
+  return {history:{cases,probes,results},audit:{runs:data.runs.length,readings,skipped,ignored,conflicts,omitted}};
+}
+function recordedPlan(data){
+  if(!data || !Object.hasOwn(data,'runs'))return partialPlan(data);
+  const {history,audit}=importRuns(data);
+  return {...partialPlan(history),capture:audit};
+}
+
+function collectFiles(paths){
+  requireInput(paths.length>=2 && paths.length<=80,'Use --collect case=file.json case=file.json ...');
+  const fs=require('node:fs');
+  const runs=paths.map(arg=>{
+    const split=arg.indexOf('=');
+    requireInput(split>0 && split+1<arg.length,'Expected label=filename');
+    const file=arg.slice(split+1), stat=fs.statSync(file);
+    requireInput(stat.isFile() && stat.size<=200000,'Use a regular report file up to 200 KB');
+    const report=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+    return {label:arg.slice(0,split),report};
+  });
+  // Assemble only documented fields. No arbitrary metadata in the export.
+  importRuns({runs});
+  return {runs:runs.map(({label,report:{format,ignored,rows}})=>({
+    label,report:{format,ignored,rows:rows.map(({name,outcome,ms})=>({name,outcome,ms}))}
+  }))};
+}
+
+const retryExample={runs:[
+  ['clean','PPPP'],['clean','PPPF'],['expired','FF?P'],['missing','FPFF']
+].map(([label,marks])=>({label,report:{format:'probeplan-node-1',ignored:1,
+  rows:['open','renew','lookup','replay'].map((name,i)=>({name,ms:[8,2,14,3][i],
+    outcome:marks[i]==='P'?'pass':marks[i]==='F'?'fail':'skip'}))
+}}))};
+
 function selfTest(){
   const small={cases:['0','1','2','3'],probes:[
     {name:'A',ms:10,fails:['0','1']},
@@ -610,10 +729,17 @@ function selfTest(){
 }
 
 function main(args) {
+  if(args[0]==='--collect'){
+    console.log(JSON.stringify(collectFiles(args.slice(1))));return;
+  }
   if(args.includes('--help')){
     console.log('node probeplan.js [history.json|-] [--observe=F?P | --policy] [--budget=N] [--json]\n'+
       'F = failed, P = passed, ? = unknown, in the fixed plan order. Use --observe to begin.\n'+
       'Input: {"cases":["ok","fault"],"probes":[{"name":"unit","ms":9,"fails":["fault"]}]}\n'+
+      'Node 24: node --test --test-reporter=./probeplan.js --test-reporter-destination=clean.json suite.cjs\n'+
+      'Repeat for each scenario. Use unique, sanitized leaf paths, then run:\n'+
+      '  node probeplan.js --collect clean=clean.json broken=fault.json > history.json\n'+
+      'Use a label twice to combine repeat runs. Disagreements for a check stay unknown.\n'+
       'For recorded results use --partial[=PF?...] alone for a JSON plan. Skips and missing cells stay unknown.\n'+
       'Use --guard or --guard=PF... to tolerate one incorrect reading (up to 10 histories).\n'+
       'Use --guard-fast[=PF...] to prefer shorter clean runs at the same worst-case limit.\n'+
@@ -630,7 +756,7 @@ function main(args) {
     requireInput(partialFlag.length===1 && paths.length<=1 && !paths[0]?.startsWith('--'),
       'Use [history.json|-] and --partial[=PF?...] alone');
     const data=paths.length?JSON.parse(require('node:fs').readFileSync(paths[0]==='-'?0:paths[0],'utf8').replace(/^\uFEFF/,'')):partialExample;
-    const answer=partialPlan(data);
+    const answer=recordedPlan(data);
     const log=partialFlag[0]==='--partial'?undefined:partialFlag[0].slice(10);
     console.log(JSON.stringify({...answer,triage:matchPartial(answer,log)},null,2));
     return;
@@ -665,7 +791,7 @@ function main(args) {
   const text=format(answer)+(answer.triage?'\n\n'+guidance(answer.triage):'');
   console.log(args.includes('--json')?JSON.stringify(answer,null,2):text);
 }
-if(typeof module!=='undefined') module.exports={partialPlan,matchPartial,certifyPartial,partialExample,oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest};
+if(typeof module!=='undefined') module.exports=Object.assign(nodeReport,{nodeReport,importRuns,recordedPlan,retryExample,partialPlan,matchPartial,certifyPartial,partialExample,oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest});
 if(typeof document==='undefined'&&(typeof require==='undefined'||typeof module==='undefined'||require.main===module)){
   try {main(typeof process==='undefined'?[]:process.argv.slice(2));}
   catch(err){console.error('ProbePlan: '+err.message); if(typeof process!=='undefined') process.exitCode=2;}
