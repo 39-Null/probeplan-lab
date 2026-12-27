@@ -1,0 +1,93 @@
+{
+  "cases": [
+    "green",
+    "migration",
+    "stale seed",
+    "timeout"
+  ],
+  "probes": [
+    {
+      "name": "schema",
+      "ms": 20
+    },
+    {
+      "name": "cache",
+      "ms": 30
+    },
+    {
+      "name": "timer",
+      "ms": 40
+    },
+    {
+      "name": "suite",
+      "ms": 500
+    }
+  ],
+  "results": [
+    {
+      "case": "green",
+      "probe": "schema",
+      "outcome": "pass"
+    },
+    {
+      "case": "green",
+      "probe": "cache",
+      "outcome": "pass"
+    },
+    {
+      "case": "green",
+      "probe": "timer",
+      "outcome": "pass"
+    },
+    {
+      "case": "green",
+      "probe": "suite",
+      "outcome": "pass"
+    },
+    {
+      "case": "migration",
+      "probe": "schema",
+      "outcome": "fail"
+    },
+    {
+      "case": "migration",
+      "probe": "cache",
+      "outcome": "skip"
+    },
+    {
+      "case": "migration",
+      "probe": "timer",
+      "outcome": "pass"
+    },
+    {
+      "case": "stale seed",
+      "probe": "cache",
+      "outcome": "fail"
+    },
+    {
+      "case": "stale seed",
+      "probe": "timer",
+      "outcome": "pass"
+    },
+    {
+      "case": "timeout",
+      "probe": "schema",
+      "outcome": "pass"
+    },
+    {
+      "case": "timeout",
+      "probe": "cache",
+      "outcome": "pass"
+    },
+    {
+      "case": "timeout",
+      "probe": "timer",
+      "outcome": "fail"
+    },
+    {
+      "case": "timeout",
+      "probe": "suite",
+      "outcome": "fail"
+    }
+  ]
+}

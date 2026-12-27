@@ -25,6 +25,10 @@
 <div class="heading"><h2>Input <span>JSON</span></h2><button type="button" id="reset">Reset example</button></div>
 <label for="input" id="spec"></label>
 <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="100000"></textarea>
+<div id="partial-section" hidden>
+<button type="button" id="load-partial">Try a history with skipped checks</button>
+<p class="small">Import explicit results when a build stopped early. Missing checks keep both outcomes open.</p>
+</div>
 <div id="recovery-section" hidden>
 <button type="button" id="load-recovery">Try a runner outage</button>
 <button type="button" id="load-journal">Recover from two outages</button>

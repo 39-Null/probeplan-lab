@@ -19,7 +19,7 @@
       'Use 1–8 equal-speed runners and 1–128 independent jobs, with integer costs in milliseconds. An optional fixture is prepared once per runner. Browser search stops at 35,000 nodes. The matrix lists assigned jobs. Your dispatcher is responsible for running them.'],
     triage:['ProbePlan / Developer tools','Choose the next diagnostic test.',
       'Use known failures to find a short, informative set of checks. Record passes and failures to narrow down the cause.',
-      'List known cases. For each probe, enter its duration in ms and the cases that fail it.',
+      'Use fails for complete histories or results for incomplete runs. Enter costs in ms.',
       'Plan probes','node probeplan.js history.json --observe',
       'Use 1–40 cases and 1–120 deterministic probes. Historical cases are equally likely. The adaptive policy is exact over the selected checks for up to 12 distinct signatures, and uses a heuristic above that. A new incident can mimic an old one. Run full regression before release.']
   };
@@ -140,7 +140,8 @@
     txt('json-title','CI matrix');txt('output',pretty(x.matrix));txt('download-label','Full schedule and matrix');
   }
   function observations(){
-    const x=triage(source,result,observed);
+    const sparse=result.mode==='partial';
+    const x=sparse?matchPartial(result,observed):triage(source,result,observed);
     const all=byId('buttons');
     for(let i=0;i<result.selected.length;i++){
       for(const b of all.children[i].querySelectorAll('button'))b.setAttribute('aria-pressed',String(observed[i]===b.value));
@@ -148,9 +149,10 @@
     const t=byId('next');t.replaceChildren();
     if(x.status==='incomplete'){
       item(t,'strong','Next · '+x.next+' ('+ms(x.probeMs)+')');
-      item(t,'p',x.remainingIfPass+' cases if it passes, '+x.remainingIfFail+' if it fails. Expected remaining time '+ms(x.expectedRemainingMs)+'.');
+      item(t,'p',x.remainingIfPass+' cases if it passes, '+x.remainingIfFail+' if it fails.'+
+        (sparse?' A missing result allows either answer.':' Expected remaining time '+ms(x.expectedRemainingMs)+'.'));
     }else{
-      item(t,'strong',({unknown:'Unseen pattern',ambiguous:'Indistinguishable cases',match:'One historical match'})[x.status]);
+      item(t,'strong',({unknown:'Unseen pattern',ambiguous:sparse?'Insufficient evidence':'Indistinguishable cases',match:'One historical match'})[x.status]);
       item(t,'p',x.action+'.');
     }
     if(x.cases.length)item(t,'p','Compatible with '+x.cases.join(' / ')+'.');
@@ -227,6 +229,17 @@
       }
     }
     observations();
+    if(x.mode==='partial'){
+      txt('command','node probeplan.js partial.json --partial');
+      txt('limits','Missing records and skips remain unknown. This mode assumes truthful readings. A full run can reveal more evidence.');
+      table('Recorded outcomes',['Case','Selected checks'],x.signatures.map(g=>[g.name,g.signature||'None']));
+      item(byId('why'),'p',x.evidence.missing+' missing outcomes. ? means no result. The plan preserves all '+x.distinctPairs+' confirmed pair distinctions.');
+      item(byId('why'),'p',x.unresolved.length+' pairs have no confirmed split in the full history. The JSON lists every such pair.');
+      for(const pair of x.unresolved.slice(0,8))item(byId('why'),'p',pair.join(' / '));
+      txt('json-title','Evidence and compatible histories');
+      txt('download-label','Plan, witnesses and matches');
+      return;
+    }
     if(x.signatures.length<=10){
       safePlan=oneErrorPlanner(source);
       byId('guard').hidden=false;showGuard();
@@ -251,6 +264,10 @@
     tree=null;byId('tree').hidden=true;byId('tree').open=false;txt('tree-output','');
     byId('error').hidden=true;
     byId('observations').hidden=mode!=='triage';
+    byId('partial-section').hidden=mode!=='triage';
+    if(mode==='triage'){
+      txt('command',labels.triage[5]);txt('limits',labels.triage[6]);
+    }
     byId('recovery-section').hidden=mode!=='schedule';
     byId('audit-section').hidden=mode!=='schedule';
     byId('decision').hidden=true;
@@ -269,7 +286,7 @@
         }else result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
         scheduleView();
       }
-      else{result=plan(source);triageView();}
+      else{result=source && Object.hasOwn(source,'results')?partialPlan(source):plan(source);triageView();}
       byId('view').hidden=false;
     }catch(e){
       output=null;byId('view').hidden=true;txt('badge','Check input');
@@ -300,6 +317,7 @@
   input.addEventListener('input',edited);
   matrixInput.addEventListener('input',edited);
   hold.addEventListener('change',render);
+  byId('load-partial').onclick=()=>{input.value=pretty(partialExample);render();};
   byId('load-journal').onclick=()=>{
     input.value=pretty(journalDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
   };

@@ -7,6 +7,7 @@
  *   node probeplan.js history.json --json   # machine-readable plan
  *   node probeplan.js - --json < rows.json  # stdin, exit 2 for input errors
  *
+ *   node probeplan.js partial.json --partial  # explicit results with possible skips
  *   node probeplan.js --policy        # bounded worst-case decision tree
  *   node probeplan.js --budget=4       # feasible even at intermediate limits
  *   node probeplan.js --guard-fast   # minimum clean mean among minimax continuations
@@ -47,6 +48,7 @@ function labels(seq,kind,limit) {
   requireInput(new Set(seq).size===seq.length, 'Duplicate '+kind+' name');
 }
 function normalize(data) {
+  requireInput(!data || !Object.hasOwn(data,'results'),'Use --partial with recorded results');
   requireInput(data && Array.isArray(data.probes),'Expected cases and probes');
   labels(data.cases,'case',40);
   labels(data.probes.map(t=>t?.name),'probe',120);
@@ -72,7 +74,7 @@ function coverage(n,tests) {
   let bit=1n;
   for (let a=0;a<n;a++) for(let b=a+1;b<n;b++){
     let found=false;
-    for(const t of tests) if(t.outcomes[a]!==t.outcomes[b]){
+    for(const t of tests) if(t.outcomes[a]!==null && t.outcomes[b]!==null && t.outcomes[a]!==t.outcomes[b]){
       masks[t.index]|=bit; found=true;
     }
     if(found) bit<<=1n;
@@ -484,6 +486,114 @@ function oneErrorPlanner(data,{preferClean=false}={}) {
   return {step,follow};
 }
 
+// Import terminal observations without treating a cancelled or missing check as a pass.
+// The same code runs in the browser and the CLI. Nothing here dispatches a job.
+const partialExample = {
+  cases:['green','migration','stale seed','timeout'],
+  probes:[{name:'schema',ms:20},{name:'cache',ms:30},{name:'timer',ms:40},{name:'suite',ms:500}],
+  results:[
+    {case:'green',probe:'schema',outcome:'pass'},
+    {case:'green',probe:'cache',outcome:'pass'},
+    {case:'green',probe:'timer',outcome:'pass'},
+    {case:'green',probe:'suite',outcome:'pass'},
+    {case:'migration',probe:'schema',outcome:'fail'},
+    {case:'migration',probe:'cache',outcome:'skip'},
+    {case:'migration',probe:'timer',outcome:'pass'},
+    {case:'stale seed',probe:'cache',outcome:'fail'},
+    {case:'stale seed',probe:'timer',outcome:'pass'},
+    {case:'timeout',probe:'schema',outcome:'pass'},
+    {case:'timeout',probe:'cache',outcome:'pass'},
+    {case:'timeout',probe:'timer',outcome:'fail'},
+    {case:'timeout',probe:'suite',outcome:'fail'}
+  ]
+};
+
+function historicalRows(data){
+  requireInput(data && Array.isArray(data.results) && data.results.length<=20000,
+    'Expected up to 20,000 historical results');
+  requireInput(Array.isArray(data.probes) && data.probes.every(p=>p && !Object.hasOwn(p,'fails')),
+    'Use results or fails, never both');
+  const {names,tests}=normalize({cases:data.cases,probes:data.probes.map(t=>({...t,fails:[]}))});
+  for(const t of tests)t.outcomes.fill(null);
+  const rows=new Map(names.map((name,i)=>[name,i]));
+  const cols=new Map(tests.map(t=>[t.name,t]));
+  let recorded=0, repeated=0, skipped=0;
+  for(const r of data.results){
+    const i=rows.get(r?.case), t=cols.get(r?.probe);
+    requireInput(t && i!==undefined,'Result references an unknown case or probe');
+    requireInput(['pass','fail','skip'].includes(r.outcome),'Use pass, fail or skip');
+    if(r.outcome==='skip'){skipped++;continue;}
+    const old=t.outcomes[i], result=r.outcome==='fail';
+    requireInput(old===null || old===result,'Contradictory results for '+r.case+' / '+r.probe);
+    if(old===null)recorded++;
+    else repeated++;
+    t.outcomes[i]=result;
+  }
+  return {names,tests,evidence:{recorded,repeated,skipped,missing:names.length*tests.length-recorded}};
+}
+
+// A pair needs two observations in the same column with opposite outcomes.
+// Compatibility with an unknown is not transitive. Keep the actual pairs.
+function certifyPartial(data,selected){
+  const {names,tests,evidence}=historicalRows(data);
+  const all=new Map(tests.map(t=>[t.name,t]));
+  requireInput(Array.isArray(selected) && selected.every(name=>all.has(name)) &&
+    selected.length===new Set(selected).size,'Invalid partial plan');
+  const subset=selected.map(name=>all.get(name));
+  const signatures=names.map((name,i)=>({name,signature:subset.map(t=>
+    t.outcomes[i]===null?'?':t.outcomes[i]?'F':'P').join('')}));
+  const unresolved=[], exclusive=new Map();
+  let distinctPairs=0;
+  for(let a=0;a<names.length;a++)for(let b=a+1;b<names.length;b++){
+    const separates=t=>typeof t.outcomes[a]==='boolean' && typeof t.outcomes[b]==='boolean' &&
+      t.outcomes[a]!==t.outcomes[b];
+    const pair=[names[a],names[b]];
+    if(!tests.some(separates)){unresolved.push(pair);continue;}
+    const kept=subset.filter(separates);
+    requireInput(kept.length,'Missing a known distinction between '+pair.join(' and '));
+    if(kept.length===1&&!exclusive.has(kept[0].name))exclusive.set(kept[0].name,pair);
+    distinctPairs++;
+  }
+  return {evidence,signatures,distinctPairs,unresolved,
+    witnesses:selected.filter(x=>exclusive.has(x)).map(probe=>({probe,pair:exclusive.get(probe)}))};
+}
+function partialPlan(data,budget=30000){
+  requireInput(Number.isInteger(budget)&&budget>=0&&budget<=200000,'Invalid search budget');
+  const {names,tests}=historicalRows(data);
+  const {all,useful}=coverage(names.length,tests);
+  const {best,cost,optimal,visited}=solve(all,useful,budget);
+  const selected=best.sort((a,b)=>a.ms-b.ms||a.index-b.index).map(t=>t.name);
+  const certificate=certifyPartial(data,selected);
+  requireInput(certificate.witnesses.length===selected.length,'Redundant check in partial plan');
+  const fullMs=tests.reduce((s,t)=>s+t.ms,0);
+  return {mode:'partial',selected,durations:best.map(t=>t.ms),costMs:cost,fullMs,savedMs:fullMs-cost,optimal,
+    explored:visited,...certificate};
+}
+function matchPartial(plan, partial='?'.repeat(plan.selected.length)){
+  requireInput(plan.mode==='partial' && typeof partial==='string' &&
+    partial.length===plan.selected.length && !/[^PF?]/.test(partial),
+    'Provide one P, F or ? for every selected check');
+  const rows=plan.signatures.filter(row=>Array.from(partial).every((seen,i)=>
+    seen==='?'||row.signature[i]==='?'||row.signature[i]===seen));
+  const cases=rows.map(r=>r.name);
+  const result={partial,cases};
+  if(!rows.length)return {...result,status:'unknown',action:'No known case fits. Run a full regression'};
+  if(rows.length===1)return {...result,status:'match',action:'One compatible history remains. Confirm with a full run'};
+  // Missing outcomes survive either reading. Prefer the largest guaranteed
+  // elimination per millisecond. This is a local ordering heuristic.
+  let best=null;
+  for(const [i,name] of plan.selected.entries()){
+    if(partial[i]!=='?')continue;
+    const pass=rows.filter(x=>x.signature[i]==='P').length;
+    const fail=rows.filter(x=>x.signature[i]==='F').length;
+    const gain=Math.min(pass,fail),cost=plan.durations[i];
+    if(gain && (!best||gain*best.probeMs>best.gain*cost))
+      best={next:name,probeMs:cost,gain,remainingIfPass:cases.length-fail,remainingIfFail:cases.length-pass};
+  }
+  if(best)return {...result,status:'incomplete',...best};
+  return {...result,status:'ambiguous',action:'No remaining check guarantees a split. Recover missing historical results or investigate manually'};
+}
+
 function selfTest(){
   const small={cases:['0','1','2','3'],probes:[
     {name:'A',ms:10,fails:['0','1']},
@@ -504,6 +614,7 @@ function main(args) {
     console.log('node probeplan.js [history.json|-] [--observe=F?P | --policy] [--budget=N] [--json]\n'+
       'F = failed, P = passed, ? = unknown, in the fixed plan order. Use --observe to begin.\n'+
       'Input: {"cases":["ok","fault"],"probes":[{"name":"unit","ms":9,"fails":["fault"]}]}\n'+
+      'For recorded results use --partial[=PF?...] alone for a JSON plan. Skips and missing cells stay unknown.\n'+
       'Use --guard or --guard=PF... to tolerate one incorrect reading (up to 10 histories).\n'+
       'Use --guard-fast[=PF...] to prefer shorter clean runs at the same worst-case limit.\n'+
       'Keep the same mode when replaying outcomes. Named logs may be reused in either mode.\n'+
@@ -513,6 +624,17 @@ function main(args) {
     return;
   }
   if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
+  const partialFlag=args.filter(x=>/^--partial(?:=|$)/.test(x));
+  if(partialFlag.length){
+    const paths=args.filter(x=>x!==partialFlag[0]);
+    requireInput(partialFlag.length===1 && paths.length<=1 && !paths[0]?.startsWith('--'),
+      'Use [history.json|-] and --partial[=PF?...] alone');
+    const data=paths.length?JSON.parse(require('node:fs').readFileSync(paths[0]==='-'?0:paths[0],'utf8').replace(/^\uFEFF/,'')):partialExample;
+    const answer=partialPlan(data);
+    const log=partialFlag[0]==='--partial'?undefined:partialFlag[0].slice(10);
+    console.log(JSON.stringify({...answer,triage:matchPartial(answer,log)},null,2));
+    return;
+  }
   const guard=args.filter(x=>/^--guard(?:-fast)?(?:=|$)/.test(x));
   if(guard.length){
     const paths=args.filter(x=>x!==guard[0]);
@@ -543,7 +665,7 @@ function main(args) {
   const text=format(answer)+(answer.triage?'\n\n'+guidance(answer.triage):'');
   console.log(args.includes('--json')?JSON.stringify(answer,null,2):text);
 }
-if(typeof module!=='undefined') module.exports={oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest};
+if(typeof module!=='undefined') module.exports={partialPlan,matchPartial,certifyPartial,partialExample,oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest};
 if(typeof document==='undefined'&&(typeof require==='undefined'||typeof module==='undefined'||require.main===module)){
   try {main(typeof process==='undefined'?[]:process.argv.slice(2));}
   catch(err){console.error('ProbePlan: '+err.message); if(typeof process!=='undefined') process.exitCode=2;}

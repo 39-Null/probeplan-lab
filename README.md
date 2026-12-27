@@ -197,6 +197,80 @@ Use `node resume-audit.cjs` for an independent check. The test enumerates 52,710
 
 ## ProbePlan
 
+### Recover evidence from incomplete CI histories
+
+A job is cancelled after its first failure. Its test log mentions a broken
+schema but says nothing about the cache check. Recording that omission as
+a pass could rule out the actual cause during the next incident.
+
+Open [Triage](https://39-null.github.io/probeplan-lab/#triage), choose
+**Try a history with skipped checks**, and mark **Fail, Fail, Pass**.
+Both the migration and stale seed histories fit. Their stored patterns
+are `F?P` and `?FP`. One is missing a cache result and the other a
+schema result. Reopen those logs before choosing a cause. To run the
+same example offline, use
+
+```sh
+node probeplan.js --partial
+node probeplan.js --partial=FFP
+node probeplan.js partial.json --partial
+```
+
+Copy the example JSON to a file to adapt it. With your own data, use
+the `selected` array in the JSON output as the reading order. A question
+mark in a reading means the check has yet to run. The browser buttons
+can also be used in any order. **Save JSON** captures the plan, pair
+witnesses, readings and compatible cases.
+
+The explicit format has a list of cases, a list of named probes with
+positive integer costs in milliseconds, and up to 20,000 result rows.
+
+```json
+{
+  "cases": ["green", "migration", "seed"],
+  "probes": [{"name": "schema", "ms": 20}],
+  "results": [
+    {"case": "green", "probe": "schema", "outcome": "pass"},
+    {"case": "migration", "probe": "schema", "outcome": "fail"},
+    {"case": "seed", "probe": "schema", "outcome": "skip"}
+  ]
+}
+```
+
+Here, a live failure leaves both migration and seed possible. A live
+pass leaves green and seed possible. Missing and skipped entries give
+no evidence. Identical terminal readings count once. Conflicting
+readings stop the import. Keep the legacy `fails` format for fully
+observed histories only. The one-error mode requires a complete history.
+
+**What the guarantee covers.** A pair of histories can be separated
+with certainty if some test has two recorded, opposite results. The
+planner covers every such pair while minimizing serial cost. Each chosen
+test has a pair that would lose its distinction without that test.
+When search hits its node limit, the returned plan still preserves
+these pairs but may cost more than the minimum. The next-check hint
+uses guaranteed eliminations per millisecond and is a heuristic.
+It stops when no guaranteed split remains. Unknowns may leave extra
+candidates. Running additional checks can still be informative. A new
+incident, a flaky result or incorrect historical labels can invalidate
+a match. Always confirm with a full run.
+
+**Reproduce the comparison.** Run `node test-partial.cjs` and
+`node test-partial-ci.cjs`. The first compares against exhaustive subset
+search on all 729 three-case, two-check matrices, 1,024 seeded examples
+and one nontransitive compatibility example. The second runs 56 actual
+ShardShift dispatch audits on constructed configurations. It simulates
+512 missing-report patterns with a fixed seed. Of 28,672 report cells,
+7,158 are withheld. Treating omissions as passes excludes the true
+configuration in 961 of 4,096 replays. The explicit import retains it in
+all 4,096, including 3,815 unique matches. Discarding every incomplete
+column retains only 5,088 confirmed pair distinctions across all
+histories. The new plans retain 13,804. Costs are an illustrative 50 ms
+per test. These are simulated missing reports, with no claim about
+production failure rates or wall-clock speed.
+
+### Work with complete deterministic histories
+
 ```sh
 node probeplan.js --observe
 node probeplan.js "--observe=?F?"

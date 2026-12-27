@@ -125,7 +125,8 @@ function loadPage(hash=''){
       assert.equal($('table').querySelectorAll('tbody')[0].children.length,data().runners.length);
     } else {
       assert.match($('command').textContent,/probeplan\.js/);
-      assert.deepEqual(output(),cli('probeplan',data(),['--json','--observe='+output().triage.partial]));
+      const flags=output().mode==='partial'?['--partial='+output().triage.partial]:['--json','--observe='+output().triage.partial];
+      assert.deepEqual(output(),cli('probeplan',data(),flags));
       assert.equal($('table').querySelectorAll('tbody')[0].children.length,output().signatures.length);
       assert.equal($('buttons').children.length,output().selected.length);
     }
@@ -153,7 +154,7 @@ function loadPage(hash=''){
     assert.equal(blobs.size,0);stats.downloads++;
   }
   async function save(mode,auditFlags=[]){
-    if(mode==='probeplan'){
+    if(mode==='probeplan'&&output().mode!=='partial'){
       const enabled=output().signatures.length<=10;
       assert.equal($('tree-save').hidden,!enabled);
       $('tree-save').click();
@@ -383,6 +384,26 @@ async function main(){
   $('run').click();ready('triage');
   assert.match($('tree-summary').textContent,/20 ms.*18 ms/);
   await save('probeplan');
+
+  assert(!$('partial-section').hidden);
+  $('load-partial').click();ready('triage');
+  assert($('tree').hidden&&$('guard').hidden);
+  assert.equal(output().evidence.missing,4);
+  assert.match($('command').textContent,/--partial/);
+  pick('F??','ambiguous');
+  pick('FFP','ambiguous');
+  assert.deepEqual(output().triage.cases,['migration','stale seed']);
+  pick('FFF','unknown');
+  pick('PFP','match');
+  assert.deepEqual(output().triage.cases,['stale seed']);
+  await save('probeplan');
+  $('clear').click();ready('triage');
+  assert.equal(output().triage.partial,'???');
+  $('schedule-link').click();assert($('partial-section').hidden);
+  $('triage-link').click();ready('triage');
+  const mixed=data();mixed.probes[0].fails=[];bad(JSON.stringify(mixed));
+  $('reset').click();ready('triage');
+  assert.doesNotMatch($('command').textContent,/--partial/);
 
   edit(JSON.stringify(hardHistory()));
   $('run').click();ready('triage');
