@@ -11,6 +11,7 @@
  *   node shardshift.js suite.json --audit=current.json --hold-setup --json
  *   node shardshift.js suite.json --audit=- --matrix < current.json
  *   node shardshift.js - --json < suite.json
+ *   node shardshift.js --stress stress.json --json
  *   node shardshift.js --journal journal.json --json
  *   node shardshift.js --resume checkpoint.json --matrix
  *   node shardshift.js suite.json --budget=0    # fast deterministic seed
@@ -577,7 +578,174 @@ const ShardShift=(() => {
       audit}};
   }
 
+  // Budgeted uncertainty. At most K job times can increase during a
+  // build. For a given runner the largest K extra durations give an
+  // attainable upper bound, even when K applies to the whole build.
+  function stress(envelope,budget=35000){
+    fields(envelope,['suite','matrix','maxSlow','slackMs','overruns','observations'],'stress input');
+    const {suite,matrix,maxSlow,slackMs=0,overruns}=envelope;
+    insist(Number.isInteger(budget)&&budget>=0&&budget<=150000,'Expected a node budget from 0 to 150000');
+    const data=compile(suite),n=data.runners.length;
+    insist(Array.isArray(overruns)&&overruns.length<=data.jobs.size,'Supply an array of overruns');
+    insist(Number.isInteger(maxSlow)&&maxSlow>=0&&maxSlow<=overruns.length,'maxSlow must be between 0 and the number of overruns');
+    insist(Number.isSafeInteger(slackMs)&&slackMs>=0&&slackMs<=1e9,'Invalid slackMs');
+    const plus=new Map();
+    for(const entry of overruns){
+      fields(entry,['id','extraMs'],'overrun');
+      const id=identifier(entry.id);
+      insist(data.jobs.has(id)&&!plus.has(id),'Unknown or duplicate overrun '+id);
+      insist(Number.isInteger(entry.extraMs)&&data.jobs.get(id).ms+entry.extraMs<=1e9,'Full duration exceeds the supported limit');
+      plus.set(id,duration(entry.extraMs));
+    }
+    const delta=id=>plus.get(id)||0;
+    const largest=(a,b)=>b-a;
+    const sum=list=>list.reduce((x,y)=>x+y,0);
+    // Independently rebuild and validate each complete schedule. The
+    // witness for the critical runner can be sent straight to replay().
+    function measure(rows){
+      const run=replay(suite,rows);
+      const profiles=run.shards.map(s=>{
+        const slow=s.jobs.filter(id=>plus.has(id)).sort((a,b)=>delta(b)-delta(a)).slice(0,maxSlow);
+        const extraMs=sum(slow.map(delta));
+        return {runner:s.runner,slow,extraMs,worstMs:s.finishMs+extraMs};
+      });
+      const witness=profiles.reduce((a,b)=>a.worstMs>=b.worstMs?a:b);
+      return {...run,profiles,worstMs:witness.worstMs,witness};
+    }
+    const original=readMatrix(suite,matrix);
+    let solution=original;
+    const current=measure(solution);
+    const cap=current.finishMs+slackMs;
+    let best=[current.worstMs,current.finishMs,current.setupMs];
+    // Restrict attention to each subset of runners. Even if setup were
+    // shared perfectly, the forced jobs and their K largest delays have
+    // to fit on those runners. A single unsplittable job also sets a floor.
+    let lowerBound={ms:0};
+    const ordered=[...data.jobs.values()].sort((a,b)=>
+      a.eligible.length-b.eligible.length||
+      (b.ms+b.setup+(maxSlow?delta(b.id):0))-(a.ms+a.setup+(maxSlow?delta(a.id):0))||
+      a.index-b.index);
+    for(const j of ordered){
+      const ms=j.ms+j.setup+(maxSlow?delta(j.id):0);
+      if(ms>lowerBound.ms)lowerBound={ms,kind:'job',job:j.id};
+    }
+    for(let mask=1;mask<(1<<n);mask++){
+      const runners=data.runners.filter((_,i)=>mask&(1<<i));
+      const fixtures=new Set(),forced=[];
+      let load=0;
+      for(const j of ordered)if((j.mask&mask)===j.mask){
+        load+=j.ms;
+        if(!fixtures.has(j.fixture)){fixtures.add(j.fixture);load+=j.setup;}
+        forced.push(delta(j.id));
+      }
+      load+=sum(forced.sort(largest).slice(0,maxSlow));
+      const ms=Math.ceil(load/runners.length);
+      if(ms>lowerBound.ms)lowerBound={ms,kind:'capacity',load,runners};
+    }
+    const rows=data.runners.map(()=>[]);
+    const warm=rows.map(()=>new Set());
+    const loads=rows.map(()=>0),extras=rows.map(()=>[]);
+    const classes=data.runners.map((_,i)=>ordered.map(x=>(x.mask>>i)&1).join(''));
+    function better(a,b){
+      for(let i=0;i<3;i++)if(a[i]!==b[i])return a[i]<b[i];
+      return false;
+    }
+    let visited=0,cut=false;
+    function visit(t,peak,normal,setup){
+      if(visited===budget){cut=true;return;}
+      visited++;
+      // All three quantities are monotone down a branch. Equality
+      // preserves the caller's dispatch order on an exact tie.
+      if(!better([peak,normal,setup],best))return;
+      if(t===ordered.length){
+        best=[peak,normal,setup];solution=rows.map(row=>row.slice());return;
+      }
+      const j=ordered[t],moves=[],empty=new Set();
+      for(const i of j.eligible){
+        // Exchangeable empty runners have identical future capabilities.
+        if(!rows[i].length){
+          if(empty.has(classes[i]))continue;
+          empty.add(classes[i]);
+        }
+        const cold=j.fixture&&!warm[i].has(j.fixture);
+        const start=cold?j.setup:0;
+        const ms=loads[i]+j.ms+start;
+        if(ms>cap)continue;
+        const top=maxSlow&&plus.has(j.id)?
+          [...extras[i],delta(j.id)].sort(largest).slice(0,maxSlow):extras[i];
+        const worst=ms+sum(top);
+        if(worst<=best[0])moves.push({i,ms,top,worst,cold,start});
+      }
+      moves.sort((a,b)=>a.worst-b.worst||a.ms-b.ms||a.start-b.start||a.i-b.i);
+      for(const {i,ms,top,worst,cold,start} of moves){
+        const prev=extras[i],old=loads[i];
+        extras[i]=top;loads[i]=ms;rows[i].push(j.id);
+        if(cold)warm[i].add(j.fixture);
+        visit(t+1,Math.max(peak,worst),Math.max(normal,ms),setup+start);
+        if(cold)warm[i].delete(j.fixture);
+        extras[i]=prev;loads[i]=old;rows[i].pop();
+        if(cut)break;
+      }
+    }
+    visit(0,0,0,0);
+    const plan=measure(solution);
+    const slow=new Set(plan.witness.slow);
+    const replayed=replay({...suite,jobs:suite.jobs.map(j=>
+      slow.has(j.id)?{...j,ms:j.ms+delta(j.id)}:j)},solution);
+    insist(plan.finishMs<=cap&&plan.worstMs>=lowerBound.ms&&
+      replayed.finishMs===plan.worstMs&&plan.worstMs===best[0]&&
+      plan.finishMs===best[1]&&plan.setupMs===best[2],'Stress replay mismatch');
+    const optimal=!cut||plan.worstMs===lowerBound.ms;
+    // Traces are diagnostic only. No measured result can influence
+    // the choice of matrix, duration caps or the optimality claim.
+    const records=envelope.observations===undefined?[]:envelope.observations;
+    insist(Array.isArray(records)&&records.length<=64,'Use at most 64 observations');
+    const seen=new Set();
+    const checks=Array.from(records,record=>{
+      fields(record,['run','jobs'],'observation');
+      const run=identifier(record.run);
+      insist(!seen.has(run),'Duplicate observation');seen.add(run);
+      insist(Array.isArray(record.jobs)&&record.jobs.length===data.jobs.size,
+        'Each observation must include every job once');
+      const values=new Map(),above=[];
+      let slower=0;
+      for(const row of record.jobs){
+        fields(row,['id','ms'],'measurement');
+        const id=identifier(row.id),actual=duration(row.ms);
+        insist(!values.has(id)&&data.jobs.has(id),'Unknown or repeated measurement');
+        values.set(id,actual);
+        const over=actual-data.jobs.get(id).ms;
+        if(over>0)slower++;
+        if(over>delta(id))above.push(id);
+      }
+      const covered=slower<=maxSlow&&!above.length;
+      const observed={...suite,jobs:suite.jobs.map(j=>({...j,ms:values.get(j.id)}))};
+      const beforeMs=replay(observed,original).finishMs;
+      const afterMs=replay(observed,solution).finishMs;
+      insist(!covered||(beforeMs<=current.worstMs&&afterMs<=plan.worstMs),'Observed bound mismatch');
+      return {run,covered,slower,above,beforeMs,afterMs,savedMs:beforeMs-afterMs};
+    });
+    return {...plan,current,nominalLimitMs:cap,maxSlow,visited,optimal,lowerBound,
+      coverage:{covered:checks.filter(t=>t.covered).length,total:checks.length,checks},
+      tieBreakProven:!cut,gapUpperBoundMs:optimal?0:plan.worstMs-lowerBound.ms,
+      savedWorstMs:current.worstMs-plan.worstMs,
+      action:better(best,[current.worstMs,current.finishMs,current.setupMs])?'replace':'keep',
+      matrix:{include:plan.shards.filter(s=>s.jobs.length).map(s=>({runner:s.runner,jobs:s.jobs}))}};
+  }
+
   function format(x){
+    if(x.profiles){
+      return ['Worst-case finish: '+x.current.worstMs+' -> '+x.worstMs+' ms ('+
+        (x.optimal?'minimum proven':'feasible')+', at most '+x.maxSlow+' slow jobs)',
+        'Normal finish: '+x.current.finishMs+' -> '+x.finishMs+' ms, limit '+x.nominalLimitMs+' ms',
+        'Setup: '+x.current.setupMs+' -> '+x.setupMs+' ms, '+x.action+' matrix',
+        ...(x.coverage.total?['Observed runs within assumptions: '+x.coverage.covered+'/'+x.coverage.total,
+          ...x.coverage.checks.map(row=>row.run+' '+(row.covered?'covered':'outside')+
+          ' ('+row.slower+' slower, above caps: '+(row.above.join(', ')||'none')+
+          '): '+row.beforeMs+' -> '+row.afterMs+' ms')]:[]),
+        'Critical runner: '+x.witness.runner+'; overruns: '+(x.witness.slow.join(', ')||'none'),
+        ...x.shards.map((s,i)=>s.runner+': '+(s.jobs.join(', ')||'idle')+' ('+x.profiles[i].worstMs+' ms worst)')].join('\n');
+    }
     if(x.journal){
       const {journal:log,...plan}=x;
       const report=['Run '+log.run+' / '+log.revision+' | '+log.waves+' waves | '+log.duplicates+' duplicate receipts',
@@ -640,6 +808,7 @@ const ShardShift=(() => {
     if(args.includes('--help')){
       console.log('node shardshift.js [suite.json|-] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js suite.json --audit=current.json [--json|--matrix] [--budget=N]\n'+
+        'node shardshift.js --stress stress.json [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js --journal journal.json [--receipts=events.ndjson] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js --resume checkpoint.json [--json|--matrix] [--budget=N]\n'+
         'Use - for one input. Audit verifies {include:[{runner,jobs}]} and keeps a better existing plan.\n'+
@@ -649,7 +818,7 @@ const ShardShift=(() => {
       return;
     }
     if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
-    let path,mode='text',budget,matrixPath,receiptPath,holdSetup=false,resuming=false,ledger=false;
+    let path,mode='text',budget,matrixPath,receiptPath,holdSetup=false,resuming=false,ledger=false,guard=false;
     for(const arg of args){
       if(arg==='--json'||arg==='--matrix'){
         insist(mode==='text','Select one output format');mode=arg.slice(2);
@@ -659,6 +828,8 @@ const ShardShift=(() => {
         insist(receiptPath===undefined,'Duplicate receipt path');
         receiptPath=arg.slice(11);
         insist(receiptPath,'Supply a receipt file or -');
+      }else if(arg==='--stress'){
+        insist(!guard,'Duplicate --stress');guard=true;
       }else if(arg==='--journal'){
         insist(!ledger,'Duplicate --journal');ledger=true;
       }else if(arg==='--resume'){
@@ -673,6 +844,8 @@ const ShardShift=(() => {
         insist(!arg.startsWith('--')&&path===undefined,'See --help for usage');path=arg;
       }
     }
+    insist(!guard||(path!==undefined&&!holdSetup&&!resuming&&!ledger&&matrixPath===undefined&&receiptPath===undefined),
+      'Use --stress with a single file or stdin only');
     insist(!holdSetup||matrixPath!==undefined,'A setup limit requires --audit');
     if(matrixPath!==undefined){
       insist(path!==undefined,'Audit requires an explicit suite file or -');
@@ -691,10 +864,10 @@ const ShardShift=(() => {
       input.receipts=readReceipts(receiptPath);
     }
     const review=holdSetup?auditWithinSetup:audit;
-    const x=ledger?journal(input,budget):resuming?resume(input,budget):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
+    const x=guard?stress(input,budget):ledger?journal(input,budget):resuming?resume(input,budget):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
     console.log(mode==='text'?format(x):JSON.stringify(mode==='matrix'?x.matrix:x,null,2));
   }
-  return {sample,schedule,resume,journal,replay,audit,auditWithinSetup,format,selfTest,main};
+  return {sample,schedule,stress,resume,journal,replay,audit,auditWithinSetup,format,selfTest,main};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=ShardShift;
 if((typeof module==='undefined'&&typeof document==='undefined')||

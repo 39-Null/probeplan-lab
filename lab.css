@@ -60,3 +60,8 @@ footer{border-top:1px solid var(--line);padding:20px 0 36px;font-size:13px}
 
 #recovery-section { margin:14px 0 8px; }
 #recovery-section .small { display:block;margin:6px 0 0;line-height:1.4; }
+
+
+#recovery-section:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#recovery-section .small{flex-basis:100%;margin-top:2px}
+#table table + table{margin-top:18px}

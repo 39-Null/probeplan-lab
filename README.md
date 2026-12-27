@@ -41,6 +41,51 @@ Map each row to a runner in your CI system. Use a trusted mapping for identifier
 * Every subset of machines must carry all work restricted to it, including at least one setup for each required fixture. Those capacity bounds and the longest single job give a lower bound. A complete search can prove a larger minimum. The default search cap is 35,000 nodes. The CLI accepts 0–150,000. At the cap the incumbent stays usable. The solver independently replays every assignment before returning it.
 * The built-in nine-job example takes 3,890 ms under rotation and 2,445 ms under the optimal assignment. This assumes fixed costs and persistent fixtures. Queue time, dependencies, contention and flaky retries are outside the model.
 
+## Plan for slow checks
+
+Two browser checks share a setup. Running them on the same machine saves the second setup, but if they both take longer the other runner sits idle. **Plan for slow checks** in the [live demo](https://39-null.github.io/probeplan-lab/#schedule) lets you trade a little normal runtime for a lower worst-case finish.
+
+```sh
+node shardshift.js --stress stress.json
+node shardshift.js --stress stress.json --json
+node shardshift.js --stress stress.json --matrix
+node shardshift.js --stress - --budget=0 --json < stress.json
+```
+
+The [example](stress.json) uses two equal-speed runners. Under normal conditions both finish in 9 seconds. Up to two jobs can take longer. Separating the browser jobs costs an extra second of setup in total. That moves the normal finish to 9.5 seconds, within the caller's 500 ms allowance. If you set `slackMs` to zero, the original matrix wins.
+
+| Quantity | Current matrix | Proposed matrix |
+| --- | ---: | ---: |
+| Normal finish | 9,000 ms | 9,500 ms |
+| Worst finish within the stated limits | 19,000 ms | 15,500 ms |
+| Observed example with two slow browser jobs | 19,000 ms | 14,500 ms |
+| Observed example with a slow build outside the limits | 12,700 ms | 13,200 ms |
+
+### Set and check the limits
+
+Supply the ordinary `suite` and the existing `matrix` in the same JSON document. All normal eligibility and one-time setup rules apply. The current matrix must assign every job exactly once.
+
+- `overruns` lists unique jobs and their maximum `extraMs` above normal duration. Each extra must be a positive integer. Total duration per job may reach one billion milliseconds. Unlisted jobs and fixture costs have zero allowance.
+- `maxSlow` limits the number of jobs that can exceed their nominal durations in the entire run. Set it between zero and the length of `overruns`. No independence assumption is needed.
+- `slackMs` defaults to zero. The new plan must finish normally within this amount of the current normal finish. This limits elapsed time, and setup can still increase. Inspect both setup totals before dispatch.
+- `observations` optionally supplies up to 64 historical runs. Give each run a unique `run` ID and a `jobs` array of actual `id` and `ms` values, one per job. These records never change the chosen plan. The report replays both matrices and names any jobs above their individual limits. A run also falls outside the model if too many checks were slower. Revisit the limits before relying on a bound with poor coverage.
+
+For each runner, the worst delay is the sum of the largest `maxSlow` extras assigned to it. This bounds every admissible run. Delaying those jobs together on the critical runner attains the bound. The returned witness is replayed against the original job data. Only one runner's witness is needed. Adding the witnesses from every runner could exceed the overall limit.
+
+Search compares worst finish, then normal finish, then total setup. It keeps the existing matrix on a full tie. For any subset of runners, jobs restricted to it must fit there even if its largest allowed delays occur together. Their total work, at least one setup per required fixture and those delays give a capacity bound. The largest individual job with its setup and allowance is another lower bound.
+
+`optimal` certifies the minimum worst finish, either from exhaustive search or a matching bound. `tieBreakProven` separately records completion of the secondary search. The incumbent is always feasible, even at zero nodes. If the budget runs out, `gapUpperBoundMs` limits how much the worst finish could still improve. This guarantee covers only the input's timing model. The tool does not predict a percentile or handle machine outages in this mode.
+
+### Reproduce the evidence
+
+```sh
+node test-stress.cjs
+node test-stress-batch.cjs
+node test-site.cjs
+```
+
+The first test enumerates all feasible assignments and delay subsets for 761 small cases and checks the bounded search against the exhaustive answer. The second uses 256 synthetic suites with fixed seeds, 8–13 jobs and 2–4 runners. With zero slack, 35 suites improved the modeled worst finish. With 5% slack, 191 improved and 65 tied. Normal finish increased in 182 cases and 12 used more setup. The median reduction in modeled worst finish was 2.99%. These simulations make no production speed claim.
+
 ## Review a CI matrix before dispatch
 
 ShardShift checks a CI matrix against the original job manifest, replays setup costs on each runner and proposes a faster schedule or one that finishes at the same time with less setup.

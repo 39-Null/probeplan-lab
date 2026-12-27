@@ -1,0 +1,136 @@
+{
+  "suite": {
+    "runners": [
+      "linux-a",
+      "linux-b"
+    ],
+    "fixtures": [
+      {
+        "id": "browser",
+        "ms": 1000
+      }
+    ],
+    "jobs": [
+      {
+        "id": "checkout",
+        "ms": 4000,
+        "fixture": "browser"
+      },
+      {
+        "id": "search",
+        "ms": 4000,
+        "fixture": "browser"
+      },
+      {
+        "id": "unit",
+        "ms": 4500
+      },
+      {
+        "id": "build",
+        "ms": 4500,
+        "on": [
+          "linux-b"
+        ]
+      }
+    ]
+  },
+  "matrix": {
+    "include": [
+      {
+        "runner": "linux-a",
+        "jobs": [
+          "checkout",
+          "search"
+        ]
+      },
+      {
+        "runner": "linux-b",
+        "jobs": [
+          "build",
+          "unit"
+        ]
+      }
+    ]
+  },
+  "maxSlow": 2,
+  "slackMs": 500,
+  "overruns": [
+    {
+      "id": "checkout",
+      "extraMs": 5000
+    },
+    {
+      "id": "search",
+      "extraMs": 5000
+    },
+    {
+      "id": "unit",
+      "extraMs": 1000
+    }
+  ],
+  "observations": [
+    {
+      "run": "browser-slow",
+      "jobs": [
+        {
+          "id": "checkout",
+          "ms": 9000
+        },
+        {
+          "id": "search",
+          "ms": 9000
+        },
+        {
+          "id": "unit",
+          "ms": 4500
+        },
+        {
+          "id": "build",
+          "ms": 4500
+        }
+      ]
+    },
+    {
+      "run": "build-slow",
+      "jobs": [
+        {
+          "id": "checkout",
+          "ms": 4000
+        },
+        {
+          "id": "search",
+          "ms": 4000
+        },
+        {
+          "id": "unit",
+          "ms": 4500
+        },
+        {
+          "id": "build",
+          "ms": 8200
+        }
+      ]
+    },
+    {
+      "run": "all-slow",
+      "jobs": [
+        {
+          "id": "checkout",
+          "ms": 5200
+        },
+        {
+          "id": "search",
+          "ms": 5100
+        },
+        {
+          "id": "unit",
+          "ms": 4800
+        },
+        {
+          "id": "build",
+          "ms": 4500
+        }
+      ]
+    }
+  ]
+}

@@ -24,8 +24,8 @@
       'Use 1–40 cases and 1–120 deterministic probes. Historical cases are equally likely. The adaptive policy is exact over the selected checks for up to 12 distinct signatures, and uses a heuristic above that. A new incident can mimic an old one. Run full regression before release.']
   };
   const input=byId('input');
-  function table(title,columns,rows){
-    const place=byId('table');place.replaceChildren();
+  function table(title,columns,rows,append=false){
+    const place=byId('table');if(!append)place.replaceChildren();
     const t=item(place,'table','');
     item(t,'caption',title);
     const head=item(item(t,'thead',''),'tr','');
@@ -51,12 +51,18 @@
   const policyMatrix={"include":[{"runner":"linux-a","jobs":["users","orders","report","exports","lint"]}]};
   const recoveryDemo={"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170}]},"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api"]}]},"checkpoints":[{"runner":"linux-a","online":true,"done":["schema"],"warm":["db"]},{"runner":"linux-b","online":true,"done":["format"]},{"runner":"linux-c","online":false,"done":[]}]};
   const journalDemo={"run":"build-24","revision":"release-17","retrySafe":true,"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170},{"id":"contract","ms":130,"fixture":"db"}]},"waves":[{"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api","contract"]}]},"online":["linux-a","linux-b"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]},{"matrix":{"include":[{"runner":"linux-a","jobs":["orders","contract"]},{"runner":"linux-b","jobs":["lint","format"]}]},"online":["linux-a"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]}],"receipts":[{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"format","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-a","job":"schema","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"lint","status":"cancelled"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-b","job":"unit","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-a","job":"orders","status":"passed"}]};
+  const stressDemo={"suite":{"runners":["linux-a","linux-b"],"fixtures":[{"id":"browser","ms":1000}],"jobs":[{"id":"checkout","ms":4000,"fixture":"browser"},{"id":"search","ms":4000,"fixture":"browser"},{"id":"unit","ms":4500},{"id":"build","ms":4500,"on":["linux-b"]}]},"matrix":{"include":[{"runner":"linux-a","jobs":["checkout","search"]},{"runner":"linux-b","jobs":["build","unit"]}]},"maxSlow":2,"slackMs":500,"overruns":[{"id":"checkout","extraMs":5000},{"id":"search","extraMs":5000},{"id":"unit","extraMs":1000}],"observations":[{"run":"browser-slow","jobs":[{"id":"checkout","ms":9000},{"id":"search","ms":9000},{"id":"unit","ms":4500},{"id":"build","ms":4500}]},{"run":"build-slow","jobs":[{"id":"checkout","ms":4000},{"id":"search","ms":4000},{"id":"unit","ms":4500},{"id":"build","ms":8200}]},{"run":"all-slow","jobs":[{"id":"checkout","ms":5200},{"id":"search","ms":5100},{"id":"unit","ms":4800},{"id":"build","ms":4500}]}]};
   function showCommand(){
     if(mode!=='schedule')return;
     const matrix=byId('matrix').value.trim();
     if(input.value.length<=100000){
       try{
         const data=JSON.parse(input.value);
+        if(data&&Object.hasOwn(data,'maxSlow')){
+          const f=input.value===pretty(stressDemo)?'stress.json':'scenario.json';
+          txt('command','node shardshift.js --stress '+f+' --json');
+          return;
+        }
         if(data&&Object.hasOwn(data,'waves')){
           const f=input.value===pretty(journalDemo)?'journal.json':'receipts.json';
           txt('command','node shardshift.js --journal '+f+' --json');
@@ -86,7 +92,34 @@
     const open=log.pending.map(p=>p.job+' ('+p.status+')');
     if(open.length)item(byId('why'),'p','Outstanding checks: '+open.join(', ')+'.');
   }
+  function stressView(x){
+    metric(x.worstMs,x.current.worstMs,'Worst finish under delays','current worst case',x.optimal);
+    txt('decision',(x.action==='keep'?'Keep the current matrix.':'Replacement available.')+
+      ' Normal finish changes from '+ms(x.current.finishMs)+' to '+ms(x.finishMs)+
+      ' within a limit of '+ms(x.nominalLimitMs)+'.');
+    byId('decision').hidden=false;
+    table('Runner budgets',['Runner','Jobs in order','Worst finish'],x.shards.map((s,i)=>
+      [s.runner,[s.jobs.join(' → ')||'Idle',ms(s.finishMs)+' normally'],ms(x.profiles[i].worstMs)]));
+    const explain=t=>item(byId('why'),'p',t);
+    explain('Allow up to '+x.maxSlow+' slow checks across the build. The critical runner is '+
+      x.witness.runner+'. '+(x.witness.slow.length?'Delaying '+x.witness.slow.join(', ')+
+      ' adds '+ms(x.witness.extraMs)+' on that runner.':'It needs no extra time to reach this finish.'));
+    explain('Setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+
+      '. The bound applies only to the delays in this input.');
+    explain(x.optimal?'No valid matrix within the normal time limit has a smaller worst finish.':
+      'Search budget reached. Further savings cannot exceed '+ms(x.gapUpperBoundMs)+'.');
+    if(x.coverage.total){
+      explain(x.coverage.covered+' of '+x.coverage.total+' recorded runs fit these delay assumptions. '+
+        'Times below replay the same job durations on both plans.');
+      table('Recorded runs',['Run','Assumptions','Current → proposed'],x.coverage.checks.map(t=>
+        [t.run,[t.covered?'Within limits':'Outside limits',
+          t.slower+' slow'+(t.above.length?', above cap: '+t.above.join(', '):'')],ms(t.beforeMs)+' → '+ms(t.afterMs)]),true);
+    }
+    output=x;
+    txt('json-title','CI matrix');txt('output',pretty(x.matrix));txt('download-label','Full stress report and matrix');
+  }
   function scheduleView(){
+    if(result.profiles)return stressView(result);
     const x=result,b=x.lowerBound,forced=x.activationBound;
     const limited=x.setupLimitMs!==undefined;
     if(x.action==='complete'){
@@ -280,7 +313,10 @@
         if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
         if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
         const review=hold.checked?ShardShift.auditWithinSetup:ShardShift.audit;
-        if(source&&(Object.hasOwn(source,'checkpoints')||Object.hasOwn(source,'waves'))){
+        if(source&&Object.hasOwn(source,'maxSlow')){
+          if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit. The stress file includes its own matrix.');
+          result=ShardShift.stress(source);
+        }else if(source&&(Object.hasOwn(source,'checkpoints')||Object.hasOwn(source,'waves'))){
           if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit before resuming.');
           result=Object.hasOwn(source,'waves')?ShardShift.journal(source):ShardShift.resume(source);
         }else result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
@@ -318,6 +354,9 @@
   matrixInput.addEventListener('input',edited);
   hold.addEventListener('change',render);
   byId('load-partial').onclick=()=>{input.value=pretty(partialExample);render();};
+  byId('load-stress').onclick=()=>{
+    input.value=pretty(stressDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
+  };
   byId('load-journal').onclick=()=>{
     input.value=pretty(journalDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
   };
