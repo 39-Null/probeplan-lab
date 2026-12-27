@@ -733,6 +733,137 @@ const ShardShift=(() => {
       matrix:{include:plan.shards.filter(s=>s.jobs.length).map(s=>({runner:s.runner,jobs:s.jobs}))}};
   }
 
+
+  // Keep the caller's original order. An idle worker may start a queued
+  // job early only if the transfer itself fits in provable waiting time.
+  // The controller sees completions, never the future service times.
+  function workQueue(request){
+    fields(request,['suite','matrix','handoffMs','minServiceMs'],'queue');
+    const {suite,matrix,handoffMs=0,minServiceMs=1}=request;
+    duration(minServiceMs);
+    insist(Number.isInteger(handoffMs)&&handoffMs>=0&&handoffMs<=1e9,'Invalid handoffMs');
+    const {jobs,runners}=compile(suite),rows=readMatrix(suite,matrix);
+    replay(suite,rows);
+    for(const job of jobs.values())insist(job.ms>=minServiceMs,"Predicted duration below service floor");
+    const active=new Map(),done=new Map(),warm=runners.map(()=>new Set());
+    const pending=rows.map(row=>new Set(row));
+    let now=0,closed=false;
+
+    function assign(i,owner,id,bound){
+      const job=jobs.get(id),cold=job.fixture&&!warm[i].has(job.fixture);
+      const setupMs=cold?job.setup:0,fee=i===owner?0:handoffMs;
+      const offer={id,runner:runners[i],from:runners[owner],atMs:now,
+        prepare:cold?job.fixture:null,setupMs,handoffMs:fee,startMs:now+fee+setupMs,
+        earliestStaticMs:bound};
+      if(cold)warm[i].add(job.fixture);
+      pending[owner].delete(id);
+      active.set(i,offer);
+      return {...offer};
+    }
+    function offers(){
+      const floor=new Map(done);
+      // Service already observed for a running check is a lower bound
+      // on its total service, even when the prediction was too small.
+      for(const x of active.values())floor.set(x.id,Math.max(minServiceMs,now-x.startMs));
+      const choices=[];
+      for(let owner=0;owner<rows.length;owner++){
+        let early=0,expected=0;
+        const prepared=new Set();
+        for(const id of rows[owner]){
+          const job=jobs.get(id);
+          if(job.fixture&&!prepared.has(job.fixture)){
+            early+=job.setup;expected+=job.setup;prepared.add(job.fixture);
+          }
+          if(pending[owner].has(id)&&now+handoffMs<=early)
+            choices.push({owner,id,early,expected,job});
+          early+=floor.get(id)??minServiceMs;
+          expected+=done.get(id)??Math.max(floor.get(id)||1,job.ms);
+        }
+      }
+      return choices.sort((a,b)=>b.expected+b.job.ms-a.expected-a.job.ms||
+        a.job.eligible.length-b.job.eligible.length||b.job.ms-a.job.ms||a.job.index-b.job.index);
+    }
+    function dispatchIdle(){
+      const issued=[];
+      for(let i=0;i<runners.length;i++){
+        if(!active.has(i)&&pending[i].size)
+          issued.push(assign(i,i,pending[i].values().next().value,null));
+      }
+      if(active.size<runners.length){
+        for(const c of offers()){
+          // Leave cold starts with the original worker. Borrowing never
+          // creates a new fixture installation on the receiver.
+          const i=c.job.eligible.find(k=>!active.has(k)&&(!c.job.fixture||warm[k].has(c.job.fixture)));
+          if(i!==undefined)issued.push(assign(i,c.owner,c.id,c.early));
+        }
+      }
+      closed=done.size===jobs.size;
+      return {atMs:now,issued,done:done.size,complete:closed};
+    }
+    function complete(atMs,finished){
+      insist(!closed&&Number.isSafeInteger(atMs)&&atMs>=now,'Invalid completion time or closed queue');
+      insist(Array.isArray(finished)&&finished.length&&finished.length<=active.size,'Expected completed jobs');
+      const seen=new Set(),batch=[];
+      for(const item of finished){
+        fields(item,['runner','id'],'completion');
+        const i=runners.indexOf(identifier(item.runner)),x=active.get(i);
+        insist(x&&x.id===identifier(item.id)&&!seen.has(i),'Unexpected or repeated completion');
+        insist(duration(atMs-x.startMs)>=minServiceMs,"Completion below service floor");
+        batch.push([i,x]);seen.add(i);
+      }
+      // Validate the entire event before changing the ordered queues.
+      now=atMs;
+      for(const [i,x] of batch){active.delete(i);done.set(x.id,now-x.startMs);}
+      return dispatchIdle();
+    }
+    return {first:dispatchIdle(),complete};
+  }
+
+  // A separate event simulator owns the service times. Only the runner
+  // and job IDs that finish at the current tick cross the boundary.
+  function simulateQueue(input){
+    fields(input,['suite','matrix','handoffMs','minServiceMs','actual'],'queue replay');
+    const {suite,matrix,handoffMs=0,minServiceMs=1,actual}=input;
+    const control=workQueue({suite,matrix,handoffMs,minServiceMs});
+    const {jobs,runners}=compile(suite);
+    const times=new Map();
+    insist(Array.isArray(actual)&&actual.length===jobs.size,'One observed duration per job required');
+    for(const row of actual){
+      fields(row,['id','ms'],'duration');
+      const id=identifier(row.id);
+      insist(jobs.has(id)&&!times.has(id),'Unexpected or duplicate duration');
+      insist(duration(row.ms)>=minServiceMs,"Observation below service floor");
+      times.set(id,row.ms);
+    }
+    const measured={...suite,jobs:suite.jobs.map(j=>({...j,ms:times.get(j.id)}))};
+    const fixed=replay(measured,readMatrix(suite,matrix));
+    const staticStart=new Map(fixed.shards.flatMap(s=>s.steps.filter(x=>x.kind==='job').map(x=>[x.id,x.startsMs])));
+    let event=control.first;
+    const inflight=new Map(),timeline=[];
+    while(!event.complete){
+      for(const item of event.issued){
+        const slot={...item,endMs:item.startMs+times.get(item.id),staticStartMs:staticStart.get(item.id)};
+        insist(slot.startMs<=slot.staticStartMs,'Job started later than its fixed assignment');
+        inflight.set(slot.runner,slot);
+        timeline.push(slot);
+      }
+      insist(inflight.size,'Missing active job');
+      const end=Math.min(...Array.from(inflight.values(),j=>j.endMs));
+      const batch=[];
+      for(const [runner,v] of inflight)if(v.endMs===end){
+        batch.push({runner,id:v.id});inflight.delete(runner);
+      }
+      event=control.complete(end,batch);
+    }
+    const plans=runners.map(id=>timeline.filter(x=>x.runner===id).map(x=>x.id));
+    const verified=replay(measured,plans);
+    insist(verified.setupMs<=fixed.setupMs&&event.atMs<=fixed.finishMs,'Queue accounting error');
+    const moved=timeline.filter(x=>x.runner!==x.from).length;
+    return {runners,fixedMs:fixed.finishMs,finishMs:event.atMs,savedMs:fixed.finishMs-event.atMs,
+      workMs:verified.workMs,setupMs:verified.setupMs,originalSetupMs:fixed.setupMs,
+      moved,handoffMs,minServiceMs,totalHandoffMs:handoffMs*moved,timeline};
+  }
+
   function format(x){
     if(x.profiles){
       return ['Worst-case finish: '+x.current.worstMs+' -> '+x.worstMs+' ms ('+
@@ -805,9 +936,15 @@ const ShardShift=(() => {
     return events;
   }
   function main(args) {
+    if(args[0]==='--queue'&&!args.includes('--help')){
+      insist(args.length===2&&(!args[1].startsWith('--')),'Use --queue FILE or --queue -');
+      console.log(JSON.stringify(simulateQueue(readJSON(args[1])),null,2));
+      return;
+    }
     if(args.includes('--help')){
       console.log('node shardshift.js [suite.json|-] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js suite.json --audit=current.json [--json|--matrix] [--budget=N]\n'+
+        'node shardshift.js --queue queue.json (event replay, JSON only)\n'+
         'node shardshift.js --stress stress.json [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js --journal journal.json [--receipts=events.ndjson] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js --resume checkpoint.json [--json|--matrix] [--budget=N]\n'+
@@ -867,7 +1004,7 @@ const ShardShift=(() => {
     const x=guard?stress(input,budget):ledger?journal(input,budget):resuming?resume(input,budget):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
     console.log(mode==='text'?format(x):JSON.stringify(mode==='matrix'?x.matrix:x,null,2));
   }
-  return {sample,schedule,stress,resume,journal,replay,audit,auditWithinSetup,format,selfTest,main};
+  return {sample,schedule,workQueue,simulateQueue,stress,resume,journal,replay,audit,auditWithinSetup,format,selfTest,main};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=ShardShift;
 if((typeof module==='undefined'&&typeof document==='undefined')||

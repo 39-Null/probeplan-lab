@@ -41,6 +41,50 @@ Map each row to a runner in your CI system. Use a trusted mapping for identifier
 * Every subset of machines must carry all work restricted to it, including at least one setup for each required fixture. Those capacity bounds and the longest single job give a lower bound. A complete search can prove a larger minimum. The default search cap is 35,000 nodes. The CLI accepts 0–150,000. At the cap the incumbent stays usable. The solver independently replays every assignment before returning it.
 * The built-in nine-job example takes 3,890 ms under rotation and 2,445 ms under the optimal assignment. This assumes fixed costs and persistent fixtures. Queue time, dependencies, contention and flaky retries are outside the model.
 
+## Give waiting checks to idle workers
+
+Choose **Replay a live queue** in the [demo](https://39-null.github.io/probeplan-lab/#schedule) or run these two commands in the project directory.
+
+```sh
+node shardshift.js --queue queue.json
+node test-queue.cjs
+```
+
+In [this example](queue.json) a build on east runs for 4,600 ms instead of 1,600. West finishes its documentation check after 1,250 ms. It can take two waiting checks while east keeps its browser test. Each handoff costs 75 ms. The final check completes at 6,500 ms instead of 8,750 ms. The dispatcher never interrupts a running check.
+
+| Check | Worker | Fixed start | Queue start | Queue finish |
+| --- | --- | ---: | ---: | ---: |
+| build | east | 0 | 0 | 4,600 |
+| docs | west | 0 | 0 | 1,250 |
+| unit | west | 8,100 | 1,325 | 1,975 |
+| lint | west | 6,500 | 2,050 | 3,650 |
+| checkout | east | 5,500 | 5,500 | 6,500 |
+
+All times are in milliseconds from the start. The CLI replays the supplied `actual` durations in a separate event simulator. It exports a timeline with setup, transfer costs, static start times and the information available at each handoff. To attach a real executor, import the controller and forward completion notifications.
+
+```js
+const {workQueue} = require('./shardshift.js');
+const {suite, matrix, handoffMs} = require('./queue.json');
+const q = workQueue({suite, matrix, handoffMs});
+console.log(q.first.issued); // Start build and docs.
+const next = q.complete(1250, [{runner:'west', id:'docs'}]);
+console.log(next.issued); // Transfer unit at 1250, begin service at 1325.
+```
+
+Start all checks in each returned `issued` list. Perform `prepare` once on the specified worker when present. Include any setup and handoff time in the clock. Call `complete(atMs, finished)` with integer elapsed milliseconds and all checks finishing at the same instant. The controller validates the entire batch before changing state. Send each successful completion exactly once. Finish when `complete` in the return value becomes true. An empty issue list can mean existing work is still running.
+
+**Execution contract.** Use one controller for a single uninterrupted run. The caller owns command mapping, start acknowledgements, failure handling and durable logging. Use only trusted commands. If a worker fails, stop the run and reconcile confirmed work using the separate recovery tools. Do not count a failure or timeout as a completion.
+
+### How the decision works
+
+Each worker takes its own remaining jobs in order. Idle workers can take unstarted jobs only when eligible and already prepared for the required fixture. For a transfer, calculate the earliest possible start on the original fixed schedule. Sum the one-time fixture costs up to and including that job, then add a lower bound on the service time of every predecessor. A finished job contributes its observed duration. A running job contributes at least its elapsed service. An unstarted job contributes the service floor. This calculation always uses the original order, even for a predecessor that already moved.
+
+Issue the transfer only when the new start, including the handoff, is no later than that lower bound. Among admissible jobs, the controller prefers the latest predicted completion on the fixed plan. Predictions affect priority only. The default service floor is 1 ms. Raise `minServiceMs` only with a guaranteed minimum for every check. The controller rejects earlier completions. A higher floor inferred solely from history can fail on new runs.
+
+Under the model, every job starts no later than on the fixed schedule. A borrowed job satisfies this by the test above. A retained job has at most its original prefix of jobs and setup work on its worker, because the worker borrows only after its own queue empties. The argument requires identical service time on every eligible worker, fixed setup and handoff costs, immediate dispatch and the stated service floor. Actual CPU contention, different machine speeds or late notifications can invalidate those assumptions. Replaying a measured trace estimates the scheduling effect at fixed durations.
+
+The standalone test covers 15,552 small assignments and service vectors, repeats the accounting independently and checks eligibility, no duplication, setup costs, start bounds and invalid completion batches.
+
 ## Plan for slow checks
 
 Two browser checks share a setup. Running them on the same machine saves the second setup, but if they both take longer the other runner sits idle. **Plan for slow checks** in the [live demo](https://39-null.github.io/probeplan-lab/#schedule) lets you trade a little normal runtime for a lower worst-case finish.

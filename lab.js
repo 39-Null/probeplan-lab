@@ -51,6 +51,7 @@
   const policyMatrix={"include":[{"runner":"linux-a","jobs":["users","orders","report","exports","lint"]}]};
   const recoveryDemo={"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170}]},"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api"]}]},"checkpoints":[{"runner":"linux-a","online":true,"done":["schema"],"warm":["db"]},{"runner":"linux-b","online":true,"done":["format"]},{"runner":"linux-c","online":false,"done":[]}]};
   const journalDemo={"run":"build-24","revision":"release-17","retrySafe":true,"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170},{"id":"contract","ms":130,"fixture":"db"}]},"waves":[{"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api","contract"]}]},"online":["linux-a","linux-b"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]},{"matrix":{"include":[{"runner":"linux-a","jobs":["orders","contract"]},{"runner":"linux-b","jobs":["lint","format"]}]},"online":["linux-a"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]}],"receipts":[{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"format","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-a","job":"schema","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"lint","status":"cancelled"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-b","job":"unit","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-a","job":"orders","status":"passed"}]};
+  const queueDemo={"suite":{"runners":["east","west"],"fixtures":[{"id":"browser","ms":900}],"jobs":[{"id":"build","ms":1600},{"id":"checkout","ms":1000,"fixture":"browser","on":["east"]},{"id":"lint","ms":1600},{"id":"unit","ms":650},{"id":"docs","ms":1250,"on":["west"]}]},"matrix":{"include":[{"runner":"east","jobs":["build","checkout","lint","unit"]},{"runner":"west","jobs":["docs"]}]},"handoffMs":75,"actual":[{"id":"build","ms":4600},{"id":"checkout","ms":1000},{"id":"lint","ms":1600},{"id":"unit","ms":650},{"id":"docs","ms":1250}]};
   const stressDemo={"suite":{"runners":["linux-a","linux-b"],"fixtures":[{"id":"browser","ms":1000}],"jobs":[{"id":"checkout","ms":4000,"fixture":"browser"},{"id":"search","ms":4000,"fixture":"browser"},{"id":"unit","ms":4500},{"id":"build","ms":4500,"on":["linux-b"]}]},"matrix":{"include":[{"runner":"linux-a","jobs":["checkout","search"]},{"runner":"linux-b","jobs":["build","unit"]}]},"maxSlow":2,"slackMs":500,"overruns":[{"id":"checkout","extraMs":5000},{"id":"search","extraMs":5000},{"id":"unit","extraMs":1000}],"observations":[{"run":"browser-slow","jobs":[{"id":"checkout","ms":9000},{"id":"search","ms":9000},{"id":"unit","ms":4500},{"id":"build","ms":4500}]},{"run":"build-slow","jobs":[{"id":"checkout","ms":4000},{"id":"search","ms":4000},{"id":"unit","ms":4500},{"id":"build","ms":8200}]},{"run":"all-slow","jobs":[{"id":"checkout","ms":5200},{"id":"search","ms":5100},{"id":"unit","ms":4800},{"id":"build","ms":4500}]}]};
   function showCommand(){
     if(mode!=='schedule')return;
@@ -58,6 +59,11 @@
     if(input.value.length<=100000){
       try{
         const data=JSON.parse(input.value);
+        if(data&&Object.hasOwn(data,'actual')){
+          const file=input.value===pretty(queueDemo)?'queue.json':'replay.json';
+          txt('command','node shardshift.js --queue '+file);
+          return;
+        }
         if(data&&Object.hasOwn(data,'maxSlow')){
           const f=input.value===pretty(stressDemo)?'stress.json':'scenario.json';
           txt('command','node shardshift.js --stress '+f+' --json');
@@ -92,6 +98,26 @@
     const open=log.pending.map(p=>p.job+' ('+p.status+')');
     if(open.length)item(byId('why'),'p','Outstanding checks: '+open.join(', ')+'.');
   }
+  function queueView(x){
+    metric(x.finishMs,x.fixedMs,'Last check completed','fixed schedule',false);
+    txt('badge','Event replay');
+    txt('decision',x.moved+' of '+x.timeline.length+' checks moved. Transfers took '+
+      ms(x.totalHandoffMs)+' in total. Setup took '+ms(x.setupMs)+' across all workers.');
+    byId('decision').hidden=false;
+    table('Dispatch log',['Job','Runner and transfer cost','Start → finish'],x.timeline.map(t=>[
+      t.id,[t.from===t.runner?t.runner:t.from+' → '+t.runner,t.from!==t.runner?ms(t.handoffMs)+' handoff':
+        t.prepare?ms(t.setupMs)+' setup for '+t.prepare:'Original runner'],
+      [ms(t.startMs)+' → '+ms(t.endMs),'Fixed start '+ms(t.staticStartMs)]]));
+    const explain=t=>item(byId('why'),'p',t);
+    const first=x.timeline.find(t=>t.runner!==t.from);
+    explain(first?'At '+ms(first.atMs)+', '+first.runner+' could take '+first.id+'. Including the transfer, it started at '+
+      ms(first.startMs)+'. On its original worker it could start no earlier than '+ms(first.earliestStaticMs)+
+      ' given the information available then.':'No waiting check met the transfer conditions while a worker was free.');
+    explain('The controller learns durations as checks finish. Each check must take the same time on every eligible worker, at least '+
+      ms(x.minServiceMs)+'. Setup and transfer costs are fixed. Wall time on a live system may differ.');
+    output=x;
+    txt('json-title','Event replay');txt('output',pretty(x));txt('download-label','Transfer decisions and timing');
+  }
   function stressView(x){
     metric(x.worstMs,x.current.worstMs,'Worst finish under delays','current worst case',x.optimal);
     txt('decision',(x.action==='keep'?'Keep the current matrix.':'Replacement available.')+
@@ -119,6 +145,7 @@
     txt('json-title','CI matrix');txt('output',pretty(x.matrix));txt('download-label','Full stress report and matrix');
   }
   function scheduleView(){
+    if(result.timeline)return queueView(result);
     if(result.profiles)return stressView(result);
     const x=result,b=x.lowerBound,forced=x.activationBound;
     const limited=x.setupLimitMs!==undefined;
@@ -313,7 +340,10 @@
         if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
         if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
         const review=hold.checked?ShardShift.auditWithinSetup:ShardShift.audit;
-        if(source&&Object.hasOwn(source,'maxSlow')){
+        if(source&&Object.hasOwn(source,'actual')){
+          if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit. The replay has its own matrix.');
+          result=ShardShift.simulateQueue(source);
+        }else if(source&&Object.hasOwn(source,'maxSlow')){
           if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit. The stress file includes its own matrix.');
           result=ShardShift.stress(source);
         }else if(source&&(Object.hasOwn(source,'checkpoints')||Object.hasOwn(source,'waves'))){
@@ -354,6 +384,9 @@
   matrixInput.addEventListener('input',edited);
   hold.addEventListener('change',render);
   byId('load-partial').onclick=()=>{input.value=pretty(partialExample);render();};
+  byId('load-queue').onclick=()=>{
+    input.value=pretty(queueDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
+  };
   byId('load-stress').onclick=()=>{
     input.value=pretty(stressDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
   };

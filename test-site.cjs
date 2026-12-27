@@ -16,7 +16,8 @@ assert(load('lab.css').length>0);
 const stats={loads:0,switches:0,observations:0,cliChecks:0,downloads:0,recoveries:0};
 
 function cli(name,data,flags){
-  const p=spawnSync(process.execPath,[join(site,name+'.js'),'-',...flags],{
+  const args=flags[0]==='--queue'?['--queue','-']:['-',...flags];
+  const p=spawnSync(process.execPath,[join(site,name+'.js'),...args],{
     input:JSON.stringify(data),encoding:'utf8',timeout:12000
   });
   assert.ifError(p.error);
@@ -174,7 +175,10 @@ function loadPage(hash=''){
     assert.equal(name,mode+'.json');
     assert.equal(blob.type,'application/json');
     const stored=JSON.parse(await blob.text());
-    if(mode==='shardshift') {
+    if(mode==='shardshift'&&auditFlags[0]==='--queue'){
+      assert.deepEqual(stored,cli(mode,data(),auditFlags));
+      assert.deepEqual(stored,output());
+    }else if(mode==='shardshift') {
       assert.deepEqual(stored,cli(mode,data(),['--json',...auditFlags]));
       assert.deepEqual(stored.matrix,output());
     } else assert.deepEqual(stored,output());
@@ -215,6 +219,17 @@ async function main(){
   ready('schedule');
   const sample=data();
   await save('shardshift');
+  $('load-queue').click();
+  assert.deepEqual(data(),JSON.parse(load('queue.json')));
+  assert.match($('command').textContent,/--queue queue.json/);
+  assert.equal($('metric').textContent,'6,500 ms');
+  assert.equal($('saving').textContent,'2,250 ms saved');
+  assert.match($('why').textContent,/2,152 ms/);
+  assert.match($('table').textContent,/Dispatch log/);
+  assert.equal(output().timeline.length,5);
+  await save('shardshift',['--queue']);
+  const broken=data();broken.actual.pop();edit(JSON.stringify(broken));$('run').click();
+  assert($('view').hidden);assert.match($('error').textContent,/observed duration/);
   $('load-stress').click();
   assert.deepEqual(data(),JSON.parse(load('stress.json')));
   assert.match($('command').textContent,/--stress stress.json/);

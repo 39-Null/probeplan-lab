@@ -1,0 +1,85 @@
+{
+  "suite": {
+    "runners": [
+      "east",
+      "west"
+    ],
+    "fixtures": [
+      {
+        "id": "browser",
+        "ms": 900
+      }
+    ],
+    "jobs": [
+      {
+        "id": "build",
+        "ms": 1600
+      },
+      {
+        "id": "checkout",
+        "ms": 1000,
+        "fixture": "browser",
+        "on": [
+          "east"
+        ]
+      },
+      {
+        "id": "lint",
+        "ms": 1600
+      },
+      {
+        "id": "unit",
+        "ms": 650
+      },
+      {
+        "id": "docs",
+        "ms": 1250,
+        "on": [
+          "west"
+        ]
+      }
+    ]
+  },
+  "matrix": {
+    "include": [
+      {
+        "runner": "east",
+        "jobs": [
+          "build",
+          "checkout",
+          "lint",
+          "unit"
+        ]
+      },
+      {
+        "runner": "west",
+        "jobs": [
+          "docs"
+        ]
+      }
+    ]
+  },
+  "handoffMs": 75,
+  "actual": [
+    {
+      "id": "build",
+      "ms": 4600
+    },
+    {
+      "id": "checkout",
+      "ms": 1000
+    },
+    {
+      "id": "lint",
+      "ms": 1600
+    },
+    {
+      "id": "unit",
+      "ms": 650
+    },
+    {
+      "id": "docs",
+      "ms": 1250
+    }
+  ]
+}
