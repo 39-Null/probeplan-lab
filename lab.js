@@ -50,12 +50,18 @@
   const policySuite={"runners":["linux-a","linux-b"],"fixtures":[{"id":"db","ms":100}],"jobs":[{"id":"users","ms":100,"fixture":"db"},{"id":"orders","ms":100,"fixture":"db"},{"id":"report","ms":100,"fixture":"db"},{"id":"exports","ms":100,"fixture":"db"},{"id":"lint","ms":120}]};
   const policyMatrix={"include":[{"runner":"linux-a","jobs":["users","orders","report","exports","lint"]}]};
   const recoveryDemo={"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170}]},"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api"]}]},"checkpoints":[{"runner":"linux-a","online":true,"done":["schema"],"warm":["db"]},{"runner":"linux-b","online":true,"done":["format"]},{"runner":"linux-c","online":false,"done":[]}]};
+  const journalDemo={"run":"build-24","revision":"release-17","retrySafe":true,"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170},{"id":"contract","ms":130,"fixture":"db"}]},"waves":[{"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api","contract"]}]},"online":["linux-a","linux-b"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]},{"matrix":{"include":[{"runner":"linux-a","jobs":["orders","contract"]},{"runner":"linux-b","jobs":["lint","format"]}]},"online":["linux-a"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]}],"receipts":[{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"format","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-a","job":"schema","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"lint","status":"cancelled"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-b","job":"unit","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-a","job":"orders","status":"passed"}]};
   function showCommand(){
     if(mode!=='schedule')return;
     const matrix=byId('matrix').value.trim();
     if(input.value.length<=100000){
       try{
         const data=JSON.parse(input.value);
+        if(data&&Object.hasOwn(data,'waves')){
+          const f=input.value===pretty(journalDemo)?'journal.json':'receipts.json';
+          txt('command','node shardshift.js --journal '+f+' --json');
+          return;
+        }
         if(data&&Object.hasOwn(data,'checkpoints')){
           const f=input.value===pretty(recoveryDemo)?'recovery.json':'checkpoint.json';
           txt('command','node shardshift.js --resume '+f+' --json');
@@ -68,6 +74,18 @@
     const audit=matrix||hold.checked?' --audit='+(demo?'policy-matrix.json':'current.json'):'';
     txt('command','node shardshift.js '+file+audit+(hold.checked?' --hold-setup':'')+' --matrix');
   }
+  function receiptView(x){
+    const log=x.journal;
+    if(!log)return;
+    txt('saving',ms(log.extraWorkMs));
+    txt('basis','Passed work beyond queue gaps');
+    item(byId('why'),'p','Run '+log.run+' at '+log.revision+' spans '+log.waves+
+      ' dispatch waves. Duplicate receipts ignored: '+log.duplicates+'.');
+    item(byId('why'),'p','Passes after an earlier gap: '+(log.extra.join(', ')||'none')+
+      '. The figure above adds the supplied durations of these jobs. Wall time depends on runner capacity.');
+    const open=log.pending.map(p=>p.job+' ('+p.status+')');
+    if(open.length)item(byId('why'),'p','Outstanding checks: '+open.join(', ')+'.');
+  }
   function scheduleView(){
     const x=result,b=x.lowerBound,forced=x.activationBound;
     const limited=x.setupLimitMs!==undefined;
@@ -76,12 +94,14 @@
       txt('badge','All checks confirmed');
       txt('decision','Nothing remains. Skip dispatch.');byId('decision').hidden=false;
       table('Completed checks',['Job','Status'],x.recovery.confirmed.map(id=>[id,'Confirmed']));
-      item(byId('why'),'p','Every job was recorded as completed in its original queue.');
+      item(byId('why'),'p','Each job has a confirmed result.');
+      receiptView(x);
       output=x;txt('json-title','No jobs left');txt('output',pretty(x.matrix));txt('download-label','Completion report');
       return;
     }
     metric(x.finishMs,x.baselineMs,x.recovery?'Time to finish remaining checks':'Last runner finishes',
       x.recovery?'queue repair':x.current?'current plan':'rotation',x.optimal);
+    receiptView(x);
     if(limited)txt('badge',x.optimal?'Minimum within limit':'Within setup limit');
     if(x.recovery){
       byId('decision').hidden=false;
@@ -243,9 +263,9 @@
         if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
         if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
         const review=hold.checked?ShardShift.auditWithinSetup:ShardShift.audit;
-        if(source&&Object.hasOwn(source,'checkpoints')){
+        if(source&&(Object.hasOwn(source,'checkpoints')||Object.hasOwn(source,'waves'))){
           if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit before resuming.');
-          result=ShardShift.resume(source);
+          result=Object.hasOwn(source,'waves')?ShardShift.journal(source):ShardShift.resume(source);
         }else result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
         scheduleView();
       }
@@ -280,6 +300,9 @@
   input.addEventListener('input',edited);
   matrixInput.addEventListener('input',edited);
   hold.addEventListener('change',render);
+  byId('load-journal').onclick=()=>{
+    input.value=pretty(journalDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
+  };
   byId('load-recovery').onclick=()=>{
     input.value=pretty(recoveryDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
   };

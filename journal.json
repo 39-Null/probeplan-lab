@@ -1,0 +1,185 @@
+{
+  "run": "build-24",
+  "revision": "release-17",
+  "retrySafe": true,
+  "suite": {
+    "runners": [
+      "linux-a",
+      "linux-b",
+      "linux-c"
+    ],
+    "fixtures": [
+      {
+        "id": "db",
+        "ms": 600
+      }
+    ],
+    "jobs": [
+      {
+        "id": "schema",
+        "ms": 120,
+        "fixture": "db"
+      },
+      {
+        "id": "orders",
+        "ms": 350,
+        "fixture": "db"
+      },
+      {
+        "id": "api",
+        "ms": 280,
+        "fixture": "db"
+      },
+      {
+        "id": "format",
+        "ms": 60
+      },
+      {
+        "id": "lint",
+        "ms": 460
+      },
+      {
+        "id": "unit",
+        "ms": 170
+      },
+      {
+        "id": "contract",
+        "ms": 130,
+        "fixture": "db"
+      }
+    ]
+  },
+  "waves": [
+    {
+      "matrix": {
+        "include": [
+          {
+            "runner": "linux-a",
+            "jobs": [
+              "schema",
+              "lint"
+            ]
+          },
+          {
+            "runner": "linux-b",
+            "jobs": [
+              "format",
+              "unit"
+            ]
+          },
+          {
+            "runner": "linux-c",
+            "jobs": [
+              "orders",
+              "api",
+              "contract"
+            ]
+          }
+        ]
+      },
+      "online": [
+        "linux-a",
+        "linux-b"
+      ],
+      "stopped": true,
+      "retained": [
+        {
+          "runner": "linux-a",
+          "warm": [
+            "db"
+          ]
+        }
+      ]
+    },
+    {
+      "matrix": {
+        "include": [
+          {
+            "runner": "linux-a",
+            "jobs": [
+              "orders",
+              "contract"
+            ]
+          },
+          {
+            "runner": "linux-b",
+            "jobs": [
+              "lint",
+              "format"
+            ]
+          }
+        ]
+      },
+      "online": [
+        "linux-a"
+      ],
+      "stopped": true,
+      "retained": [
+        {
+          "runner": "linux-a",
+          "warm": [
+            "db"
+          ]
+        }
+      ]
+    }
+  ],
+  "receipts": [
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 2,
+      "runner": "linux-b",
+      "job": "format",
+      "status": "passed"
+    },
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 1,
+      "runner": "linux-a",
+      "job": "schema",
+      "status": "passed"
+    },
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 2,
+      "runner": "linux-b",
+      "job": "lint",
+      "status": "cancelled"
+    },
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 1,
+      "runner": "linux-c",
+      "job": "api",
+      "status": "passed"
+    },
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 1,
+      "runner": "linux-b",
+      "job": "unit",
+      "status": "passed"
+    },
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 1,
+      "runner": "linux-c",
+      "job": "api",
+      "status": "passed"
+    },
+    {
+      "run": "build-24",
+      "revision": "release-17",
+      "wave": 2,
+      "runner": "linux-a",
+      "job": "orders",
+      "status": "passed"
+    }
+  ]
+}

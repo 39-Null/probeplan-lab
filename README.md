@@ -115,6 +115,68 @@ A separate stress case gives four runners eight fixtures costing 1,000 ms each, 
 
 `test-setup.cjs` enumerates another 300,397 assignments for 771 cases. All 6,939 runs check a replayed assignment and both proof flags against enumeration. With 150,000 nodes, all three modes certify the exact optimum in every case. In 110 cases the setup limit increases the minimum feasible finish. Smaller budgets produce 165 calls that certify only the finish. Use **Load example suite and matrix** for the 700 ms example. Turn off the setup limit and clear the matrix to return to rotation.
 
+## Reconcile receipts after repeated outages
+
+Select **Recover from two outages** in the [schedule demo](https://39-null.github.io/probeplan-lab/#schedule). A queue ran `format` before `unit`, but only the second receipt survived. Another runner stopped during a later dispatch. A prefix checkpoint cannot represent a later pass when the earlier result is missing. The journal can use that pass while keeping the missing job on the retry list.
+
+In [the two-wave example](journal.json), five checks passed, including three beyond a queue gap. Their three durations total **510 ms of work**. A duplicated receipt adds no credit. The database on the last runner is still warm. The retry matrix contains only `contract` (missing) and `lint` (cancelled), taking a modeled 590 ms on that runner.
+
+```sh
+node shardshift.js --journal journal.json
+node shardshift.js --journal journal.json --json
+node shardshift.js --journal waves.json --receipts=receipts.ndjson --matrix
+node shardshift.js --journal waves.json --receipts=- --json < receipts.ndjson
+```
+
+Use the full report first. Its `journal.audit` lists every assigned job in dispatch order, even when no receipt was recorded. Inspect `pending` and each retry reason. Check `action` before dispatching. On `complete`, skip dispatch. Invalid input, a failed test or an impossible assignment exits 2 without printing a matrix. Each command runs locally. You control the workers and decide whether to send the plan.
+
+### Check the recovery loop locally
+
+Run `node test-live-recovery.cjs` to execute actual Node syntax checks on
+five files in this repository. The adapter suppresses one success receipt,
+duplicates another and cancels a job twice. It sends the solver's output
+back through the same fixed file list until the journal reports completion.
+Six child processes run in three waves. Only the check whose success
+receipt went missing runs twice. Worker loss and timing are simulated.
+The adapter accepts no commands from the journal.
+
+Run `node test-two-wave.cjs` for an independent exhaustive check on a
+four-job example. Across 12,128 histories it enumerates 23,600 feasible
+continuations and compares both finish time and setup cost. The check
+covers lost receipts, duplicate messages and database retention.
+
+### Connect a CI log
+
+1. Give a build a distinct `run` ID and bind it to one immutable `revision` and suite. Record the actual dispatch matrix in the first element of `waves`. Use short opaque identifiers. The runner ID must identify a specific environment.
+2. Have each worker emit a terminal receipt after each independent check. Concatenate the files in any order. [receipts.ndjson](receipts.ndjson) uses one JSON object per line. For the browser, include the same objects as a `receipts` array. Choose one source.
+3. Stop all workers. Set `stopped` to true for the wave only after confirming the barrier. List the runners available for the next wave in `online`. Enter `retained` only for fixtures you have checked on that same runner. Each fixture needs a successful check there or uninterrupted confirmation across every intervening barrier. Omission discards warmth.
+4. Reconcile only when all unconfirmed jobs are safe to repeat. Set `retrySafe` to true if this holds. An absent or cancelled receipt leaves the job pending. Exactly matching duplicates count once. A failed test, contradictory report, wrong revision or runner, or a receipt for a job outside that wave blocks the plan.
+5. If interrupted again, append the next matrix that actually ran as another wave and add its receipts. Wave numbers start at 1. A new matrix must cover every remaining job exactly once on an eligible runner available at the preceding barrier. Keep confirmed results from earlier waves. A late correction that invalidates a past dispatch requires operator review.
+
+```json
+{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"lint","status":"cancelled"}
+```
+
+Use `passed`, `cancelled` or `failed` for status. This is a small input format for CI adapters. Supply trusted, complete terminal outcomes from the same run. The planner cannot authenticate workers, detect an unreported test failure, confirm teardown or enforce exactly-once execution. Jobs with side effects or dependencies need a different recovery procedure. Limits are 32 waves, 8,192 receipts and the usual suite limits. Browser input is capped at 100,000 characters.
+
+### Check the comparison
+
+```sh
+node test-journal.cjs
+node test-site.cjs
+```
+
+The journal test checks the original prefix interface against the receipt interface. To include the previous implementation, run `node test-journal.cjs path/to/previous/shardshift.js` with a trusted copy of [the prior module](https://github.com/39-Null/probeplan-lab/blob/cad837807c79199909053bea7d8b27170f48fc54/shardshift.js). The test verifies its digest and compares every old plan with the unchanged prefix interface. A separate replay checks job coverage, assignment restrictions and timing.
+
+Each trial uses the same synthetic job costs, available runners, fixture declarations and search budget. The prefix interface receives the longest fully evidenced prefix on each runner. An operator could also reconcile records manually and prepare a reduced suite. The comparison measures automatic recognition of extra passes using those inputs.
+
+| Trial set | Cases | Extra passes | Less retry work | Finish sooner | Tie | Later | Prefix finish sum | Journal finish sum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Three runners, seed 7219 | 128 | 181 | 98 | 80 | 48 | 0 | 110,740 ms | 85,938 ms |
+| Four runners with restrictions, seed 105437 | 128 | 226 | 103 | 78 | 50 | 0 | 108,524 ms | 88,475 ms |
+
+Each set simulates a single lost runner. The remaining 254 nonempty plans undergo a second interruption and replay with a zero-node search budget. The test also rejects 31 invalid histories and checks 13 CLI invocations. These totals are modeled remaining durations. They exclude incident response time, planner execution, collection latency and past work. Actual CI timings will vary.
+
 ## Recover after a runner outage
 
 The default plan starts every runner at once. Use recovery when a runner disappears during an otherwise independent build. Stop the old workers first and record exactly which jobs have completed. Use only confirmed results for the same revision. If the status of an in-flight job is uncertain, leave it out of the completed prefix and retry it only if this is safe.

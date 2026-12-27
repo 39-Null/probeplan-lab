@@ -222,6 +222,19 @@ async function main(){
   $('run').click();assert(!$('error').hidden && $('view').hidden);
   $('reset').click();ready('schedule');assert($('decision').hidden);
 
+  $('load-journal').click();
+  assert.deepEqual(data(),JSON.parse(load('journal.json')));
+  assert.deepEqual(output(),cli('shardshift',data(),['--journal','--matrix']));
+  assert.match($('decision').textContent,/5 checks confirmed/);
+  assert.match($('command').textContent,/--journal journal.json/);
+  assert.match($('why').textContent,/lint .cancelled./);
+  assert.equal($('metric').textContent,'590 ms');
+  assert.equal($('saving').textContent,'510 ms');
+  const log=data();
+  log.receipts[0].revision='other';
+  edit(JSON.stringify(log));$('run').click();
+  assert($('view').hidden);
+  assert.match($('error').textContent,/another run or revision/);
   $('load-recovery').click();
   assert.deepEqual(data(),JSON.parse(load('recovery.json')));
   assert.deepEqual(output(),cli('shardshift',data(),['--resume','--matrix']));

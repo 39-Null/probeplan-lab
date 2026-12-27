@@ -11,6 +11,7 @@
  *   node shardshift.js suite.json --audit=current.json --hold-setup --json
  *   node shardshift.js suite.json --audit=- --matrix < current.json
  *   node shardshift.js - --json < suite.json
+ *   node shardshift.js --journal journal.json --json
  *   node shardshift.js --resume checkpoint.json --matrix
  *   node shardshift.js suite.json --budget=0    # fast deterministic seed
  *   node shardshift.js --self-test
@@ -482,7 +483,108 @@ const ShardShift=(() => {
     return {...plan,recovery:{...summary,orphan},action:'resume'};
   }
 
+  // Rebuild trusted checkpoints from terminal CI receipts. Every wave
+  // describes the matrix actually sent, even when a human rerouted jobs.
+  // No receipt is enough by itself to authorize dispatch.
+  function journal(log,budget=35000){
+    fields(log,['run','revision','suite','waves','receipts','retrySafe'],'journal');
+    const {suite,waves,receipts}=log;
+    identifier(log.run); identifier(log.revision);
+    insist(log.retrySafe===true,'Confirm that every unproven check is safe to retry');
+    insist(Array.isArray(waves)&&waves.length>=1&&waves.length<=32,'Expected 1 to 32 waves');
+    insist(Array.isArray(receipts)&&receipts.length<=8192,'Expected up to 8192 terminal receipts');
+    const {runners,jobs}=compile(suite);
+    const events=waves.map(()=>new Map());
+    let duplicates=0;
+    for(const record of receipts){
+      fields(record,['run','revision','wave','runner','job','status'],'receipt');
+      const {run,revision,wave,runner,job,status}=record;
+      insist(run===log.run&&revision===log.revision,'Receipt from another run or revision');
+      insist(Number.isInteger(wave)&&wave>0&&wave<=waves.length,'Unexpected receipt wave');
+      insist(runners.includes(identifier(runner))&&jobs.has(identifier(job)),'Unknown receipt runner or job');
+      insist(status!=='failed','Test failed: '+job+'. Investigate before retrying.');
+      insist(status==='passed'||status==='cancelled','Expected a terminal passed or cancelled receipt');
+      const bucket=events[wave-1], previous=bucket.get(job);
+      if(previous){
+        insist(previous.status===status&&previous.runner===runner,'Conflicting receipts for '+job);
+        duplicates++;
+      }else bucket.set(job,record);
+    }
+    const done=new Set(), passed=runners.map(()=>[]), audit=[], pending=[], extra=[];
+    let live=new Set(runners), warm=runners.map(()=>new Set()), latest;
+    for(const [k,row] of waves.entries()){
+      fields(row,['matrix','online','retained','stopped'],'wave');
+      insist(row.stopped===true,'Stop every old worker before scheduling another wave');
+      insist(done.size<jobs.size,'Wave after completion');
+      latest=readMatrix(suite,row.matrix);
+      const active=new Set(), collected=events[k], nextWarm=runners.map(()=>new Set());
+      for(const [i,ids] of latest.entries()){
+        const runner=runners[i];
+        if(ids.length)insist(live.has(runner),'Dispatch to unavailable runner '+runner);
+        let gap=false;
+        for(const job of ids){
+          const spec=jobs.get(job), receipt=collected.get(job);
+          insist(spec&&spec.eligible.includes(i),'Invalid dispatch for '+job);
+          insist(!done.has(job)&&!active.has(job),'Repeated dispatch of '+job);
+          active.add(job);
+          if(receipt){
+            insist(receipt.runner===runner,'Receipt on wrong runner for '+job);
+            collected.delete(job);
+          }
+          const status=receipt?.status||'missing';
+          if(status==='passed'){
+            if(gap)extra.push(job);
+            passed[i].push(job);
+            if(spec.fixture)warm[i].add(spec.fixture);
+          }else{
+            gap=true;
+            if(k===waves.length-1)pending.push({job,runner,status});
+          }
+          audit.push({wave:k+1,runner,job,status});
+        }
+      }
+      insist(!collected.size,'Receipt for an undispatched job');
+      insist(active.size===jobs.size-done.size,'Wave must dispatch every outstanding job exactly once');
+      for(const ids of passed)for(const id of ids)done.add(id);
+      live=new Set(distinct(row.online,'online runner',0,runners.length));
+      insist([...live].every(id=>runners.includes(id)),'Unknown online runner');
+      const kept=row.retained===undefined?[]:row.retained;
+      insist(Array.isArray(kept)&&kept.length<=runners.length,'Invalid fixture retention list');
+      for(const item of kept){
+        fields(item,['runner','warm'],'retention');
+        const i=runners.indexOf(identifier(item.runner));
+        insist(live.has(item.runner)&&!nextWarm[i].size,'Missing, offline or repeated retention runner');
+        for(const fixture of distinct(item.warm,'retained fixtures',1,64)){
+          insist(warm[i].has(fixture),'Fixture continuity lost on '+item.runner);
+          nextWarm[i].add(fixture);
+        }
+      }
+      warm=nextWarm;
+    }
+    // The original prefix validator remains strict. Independent checks
+    // allow a synthetic partition: verified passes first, live queues last.
+    // This derived matrix is never handed to the dispatcher.
+    const include=[], checkpoints=[];
+    for(const [i,runner] of runners.entries()){
+      const queue=passed[i].concat(latest[i].filter(job=>!done.has(job)));
+      if(queue.length)include.push({runner,jobs:queue});
+      checkpoints.push({runner,online:live.has(runner),done:passed[i],warm:[...warm[i]]});
+    }
+    const plan=resume({suite,matrix:{include},checkpoints},budget);
+    const workOf=ids=>ids.reduce((sum,id)=>sum+jobs.get(id).ms,0);
+    return {...plan,journal:{run:log.run,revision:log.revision,waves:waves.length,
+      duplicates,pending,extra,extraWorkMs:workOf(extra),confirmedWorkMs:workOf([...done]),
+      audit}};
+  }
+
   function format(x){
+    if(x.journal){
+      const {journal:log,...plan}=x;
+      const report=['Run '+log.run+' / '+log.revision+' | '+log.waves+' waves | '+log.duplicates+' duplicate receipts',
+        log.extra.length+' additional passes beyond a prefix ('+log.extraWorkMs+' ms of job work)'];
+      for(const row of log.pending)report.push('  Retry '+row.job+' / '+row.status+' on '+row.runner);
+      return report.join('\n')+'\n'+format(plan);
+    }
     if(x.action==='complete')return 'ShardShift / all checks confirmed. Skip dispatch.';
     const rows=['ShardShift / '+(x.optimal?'minimum verified':'feasible, search budget reached'),
       'Completion: '+x.baselineMs+' -> '+x.finishMs+' ms ('+x.savedMs+
@@ -523,10 +625,22 @@ const ShardShift=(() => {
   function readJSON(path){
     return JSON.parse(require('node:fs').readFileSync(path==='-'?0:path,'utf8').replace(/^\uFEFF/,''));
   }
+  function readReceipts(path){
+    const data=require('node:fs').readFileSync(path==='-'?0:path,'utf8').replace(/^\uFEFF/,'');
+    const events=[];
+    for(const [i,line] of data.split(/\r?\n/).entries()){
+      if(!line.trim())continue;
+      insist(events.length<8192,'Expected up to 8192 terminal receipts');
+      try{events.push(JSON.parse(line));}
+      catch{throw new TypeError('Broken receipt JSON on line '+(i+1));}
+    }
+    return events;
+  }
   function main(args) {
     if(args.includes('--help')){
       console.log('node shardshift.js [suite.json|-] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js suite.json --audit=current.json [--json|--matrix] [--budget=N]\n'+
+        'node shardshift.js --journal journal.json [--receipts=events.ndjson] [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js --resume checkpoint.json [--json|--matrix] [--budget=N]\n'+
         'Use - for one input. Audit verifies {include:[{runner,jobs}]} and keeps a better existing plan.\n'+
         'Add --hold-setup to --audit to cap setup at the current total. Both proofs then apply within this limit.\n'+
@@ -535,12 +649,18 @@ const ShardShift=(() => {
       return;
     }
     if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
-    let path,mode='text',budget,matrixPath,holdSetup=false,resuming=false;
+    let path,mode='text',budget,matrixPath,receiptPath,holdSetup=false,resuming=false,ledger=false;
     for(const arg of args){
       if(arg==='--json'||arg==='--matrix'){
         insist(mode==='text','Select one output format');mode=arg.slice(2);
       }else if(/^--budget=[0-9]+$/.test(arg)){
         insist(budget===undefined,'Duplicate budget');budget=Number(arg.slice(9));
+      }else if(arg.startsWith('--receipts=')){
+        insist(receiptPath===undefined,'Duplicate receipt path');
+        receiptPath=arg.slice(11);
+        insist(receiptPath,'Supply a receipt file or -');
+      }else if(arg==='--journal'){
+        insist(!ledger,'Duplicate --journal');ledger=true;
       }else if(arg==='--resume'){
         insist(!resuming,'Duplicate --resume');resuming=true;
       }else if(arg==='--hold-setup'){
@@ -559,12 +679,22 @@ const ShardShift=(() => {
       insist(path!=='-'||matrixPath!=='-','Only one input can come from stdin');
     }
     insist(!resuming||(path!==undefined&&matrixPath===undefined),'Resume requires one checkpoint file without --audit');
+    insist(!ledger||(path!==undefined&&!resuming&&matrixPath===undefined),'Journal requires one file without --resume or --audit');
+    if(receiptPath!==undefined){
+      insist(ledger,'A separate receipt stream requires --journal');
+      insist(path!=='-'||receiptPath!=='-','Only one input can come from stdin');
+    }
     const input=path===undefined?sample:readJSON(path);
+    if(receiptPath!==undefined){
+      insist(input&&typeof input==='object'&&!Object.hasOwn(input,'receipts'),
+        'Use a separate receipt stream or embedded receipts');
+      input.receipts=readReceipts(receiptPath);
+    }
     const review=holdSetup?auditWithinSetup:audit;
-    const x=resuming?resume(input,budget):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
+    const x=ledger?journal(input,budget):resuming?resume(input,budget):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
     console.log(mode==='text'?format(x):JSON.stringify(mode==='matrix'?x.matrix:x,null,2));
   }
-  return {sample,schedule,resume,replay,audit,auditWithinSetup,format,selfTest,main};
+  return {sample,schedule,resume,journal,replay,audit,auditWithinSetup,format,selfTest,main};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=ShardShift;
 if((typeof module==='undefined'&&typeof document==='undefined')||

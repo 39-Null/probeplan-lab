@@ -1,0 +1,7 @@
+{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"format","status":"passed"}
+{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-a","job":"schema","status":"passed"}
+{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"lint","status":"cancelled"}
+{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"}
+{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-b","job":"unit","status":"passed"}
+{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"}
+{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-a","job":"orders","status":"passed"}
