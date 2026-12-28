@@ -9,6 +9,8 @@
  *   node shardshift.js                      # run the built-in example
  *   node shardshift.js suite.json --matrix  # JSON ready for a CI dispatcher
  *   node shardshift.js suite.json --audit=current.json --hold-setup --json
+ *   node shardshift.js --resume restart.json --hold-setup --json
+ *   node shardshift.js --journal journal.json --hold-setup --json
  *   node shardshift.js suite.json --audit=- --matrix < current.json
  *   node shardshift.js - --json < suite.json
  *   node shardshift.js --stress stress.json --json
@@ -419,7 +421,36 @@ const ShardShift=(() => {
   // An interruption is a barrier. Every old executor must be stopped.
   // Only a confirmed prefix can be retired. A surviving worker can reuse
   // an explicitly retained fixture if some completed job required it.
-  function resume(envelope,budget=35000){
+  function resume(envelope,budget=35000){return recover(envelope,budget,false);}
+  function resumeWithinSetup(envelope,budget=35000){return recover(envelope,budget,true);}
+
+  // Price only future fixture starts, by runner, on both schedules.
+  // The same retained copy can be used repeatedly, but never transferred.
+  function setupLedger(plan,suite,retained){
+    const price=new Map((suite.fixtures||[]).map(f=>[f.id,f.ms]));
+    const kept=new Map(retained.map(row=>[row.runner,new Set(row.warm)]));
+    function charges(shards){
+      const rows=[];
+      for(const shard of shards){
+        const seen=new Set(kept.get(shard.runner));
+        for(const step of shard.steps){
+          if(step.kind!=='setup')continue;
+          const ms=price.get(step.id);
+          insist(!seen.has(step.id)&&step.endsMs-step.startsMs===ms,'Invalid recovery charge');
+          seen.add(step.id);
+          rows.push({runner:shard.runner,fixture:step.id,ms});
+        }
+      }
+      return rows;
+    }
+    const baseline=charges(plan.current.shards),planned=charges(plan.shards);
+    const total=items=>items.reduce((sum,r)=>sum+r.ms,0);
+    insist(total(baseline)===plan.setupLimitMs&&total(planned)===plan.setupMs&&
+           total(planned)<=total(baseline),'Recovery setup limit exceeded');
+    return {baseline,planned,remainingMs:plan.setupLimitMs-plan.setupMs};
+  }
+
+  function recover(envelope,budget=35000,holdSetup=false){
     fields(envelope,['suite','matrix','checkpoints'],'resume input');
     const {suite,matrix,checkpoints}=envelope;
     const {runners,jobs}=compile(suite);
@@ -460,6 +491,7 @@ const ShardShift=(() => {
     }
     const summary={confirmed:[...jobs.keys()].filter(id=>done.has(id)),lost,retained};
     if(!pending.length)return {recovery:summary,action:'complete',finishMs:0,workMs:0,setupMs:0,
+        ...(holdSetup?{setupLimitMs:0,setupLedger:{baseline:[],planned:[],remainingMs:0}}:{}),
         matrix:{include:[]},shards:[],optimal:true,setupOptimal:true};
     const rest={...suite,runners:online,jobs:pending};
     const warm=online.map(id=>new Set(byName.get(id).warm));
@@ -472,7 +504,8 @@ const ShardShift=(() => {
       const candidates=online.filter(x=>jobs.get(id).eligible.includes(runners.indexOf(x)));
       base[online.indexOf(candidates[orphan++%candidates.length])].push(id);
     }
-    const plan=dispatch(rest,budget,base,false,warm);
+    const plan=dispatch(rest,budget,base,holdSetup,warm);
+    if(holdSetup)plan.setupLedger=setupLedger(plan,rest,retained);
     // Verify full coverage against the original manifest, not just rest.
     const seen=new Set(done);
     for(const row of plan.matrix.include)for(const id of row.jobs){
@@ -487,7 +520,9 @@ const ShardShift=(() => {
   // Rebuild trusted checkpoints from terminal CI receipts. Every wave
   // describes the matrix actually sent, even when a human rerouted jobs.
   // No receipt is enough by itself to authorize dispatch.
-  function journal(log,budget=35000){
+  function journal(log,budget=35000){return reconcile(log,budget,false);}
+  function journalWithinSetup(log,budget=35000){return reconcile(log,budget,true);}
+  function reconcile(log,budget=35000,holdSetup=false){
     fields(log,['run','revision','suite','waves','receipts','retrySafe'],'journal');
     const {suite,waves,receipts}=log;
     identifier(log.run); identifier(log.revision);
@@ -571,7 +606,7 @@ const ShardShift=(() => {
       if(queue.length)include.push({runner,jobs:queue});
       checkpoints.push({runner,online:live.has(runner),done:passed[i],warm:[...warm[i]]});
     }
-    const plan=resume({suite,matrix:{include},checkpoints},budget);
+    const plan=recover({suite,matrix:{include},checkpoints},budget,holdSetup);
     const workOf=ids=>ids.reduce((sum,id)=>sum+jobs.get(id).ms,0);
     return {...plan,journal:{run:log.run,revision:log.revision,waves:waves.length,
       duplicates,pending,extra,extraWorkMs:workOf(extra),confirmedWorkMs:workOf([...done]),
@@ -895,6 +930,12 @@ const ShardShift=(() => {
     if(x.setupLimitMs!==undefined)rows.push('Total setup limit: '+x.setupLimitMs+' ms (both proofs respect this limit)');
     if(x.current)rows.push('Decision: '+x.action+' | cold starts: '+x.current.setupMs+' -> '+x.setupMs+
       ' ms | remaining completion gap at most '+x.gapUpperBoundMs+' ms');
+    if(x.setupLedger){
+      for(const name of ['baseline','planned']){
+        const charges=x.setupLedger[name].map(c=>c.runner+'/'+c.fixture+' '+c.ms+' ms');
+        rows.push('Future setup ('+name+'): '+(charges.join(', ')||'none'));
+      }
+    }
     if(x.recovery)rows.push('Resume only: '+x.recovery.confirmed.length+' confirmed | '+
       x.recovery.orphan+' displaced | offline: '+(x.recovery.lost.join(', ')||'none'));
     for(const s of x.shards){
@@ -946,10 +987,10 @@ const ShardShift=(() => {
         'node shardshift.js suite.json --audit=current.json [--json|--matrix] [--budget=N]\n'+
         'node shardshift.js --queue queue.json (event replay, JSON only)\n'+
         'node shardshift.js --stress stress.json [--json|--matrix] [--budget=N]\n'+
-        'node shardshift.js --journal journal.json [--receipts=events.ndjson] [--json|--matrix] [--budget=N]\n'+
-        'node shardshift.js --resume checkpoint.json [--json|--matrix] [--budget=N]\n'+
+        'node shardshift.js --journal journal.json [--receipts=events.ndjson] [--hold-setup] [--json|--matrix] [--budget=N]\n'+
+        'node shardshift.js --resume checkpoint.json [--hold-setup] [--json|--matrix] [--budget=N]\n'+
         'Use - for one input. Audit verifies {include:[{runner,jobs}]} and keeps a better existing plan.\n'+
-        'Add --hold-setup to --audit to cap setup at the current total. Both proofs then apply within this limit.\n'+
+        'Use --hold-setup to cap cold starts at the current matrix (--audit) or repaired queue (--resume, --journal).\n'+
         'Use --json to compare timelines or --matrix for a dispatchable result.\n'+
         'Use --self-test for offline checks. Omit the file for a complete example. Invalid input exits 2.');
       return;
@@ -983,7 +1024,7 @@ const ShardShift=(() => {
     }
     insist(!guard||(path!==undefined&&!holdSetup&&!resuming&&!ledger&&matrixPath===undefined&&receiptPath===undefined),
       'Use --stress with a single file or stdin only');
-    insist(!holdSetup||matrixPath!==undefined,'A setup limit requires --audit');
+    insist(!holdSetup||matrixPath!==undefined||resuming||ledger,'A setup limit requires --audit, --resume or --journal');
     if(matrixPath!==undefined){
       insist(path!==undefined,'Audit requires an explicit suite file or -');
       insist(path!=='-'||matrixPath!=='-','Only one input can come from stdin');
@@ -1001,10 +1042,10 @@ const ShardShift=(() => {
       input.receipts=readReceipts(receiptPath);
     }
     const review=holdSetup?auditWithinSetup:audit;
-    const x=guard?stress(input,budget):ledger?journal(input,budget):resuming?resume(input,budget):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
+    const x=guard?stress(input,budget):ledger?reconcile(input,budget,holdSetup):resuming?recover(input,budget,holdSetup):matrixPath===undefined?schedule(input,budget):review(input,readJSON(matrixPath),budget);
     console.log(mode==='text'?format(x):JSON.stringify(mode==='matrix'?x.matrix:x,null,2));
   }
-  return {sample,schedule,workQueue,simulateQueue,stress,resume,journal,replay,audit,auditWithinSetup,format,selfTest,main};
+  return {sample,schedule,workQueue,simulateQueue,stress,resume,resumeWithinSetup,journal,journalWithinSetup,replay,audit,auditWithinSetup,format,selfTest,main};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=ShardShift;
 if((typeof module==='undefined'&&typeof document==='undefined')||

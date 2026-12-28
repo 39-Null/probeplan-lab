@@ -49,6 +49,7 @@
   const hold=byId('hold-setup');
   const policySuite={"runners":["linux-a","linux-b"],"fixtures":[{"id":"db","ms":100}],"jobs":[{"id":"users","ms":100,"fixture":"db"},{"id":"orders","ms":100,"fixture":"db"},{"id":"report","ms":100,"fixture":"db"},{"id":"exports","ms":100,"fixture":"db"},{"id":"lint","ms":120}]};
   const policyMatrix={"include":[{"runner":"linux-a","jobs":["users","orders","report","exports","lint"]}]};
+  const restartDemo={"suite":{"runners":["alpha","beta","lost"],"fixtures":[{"id":"db","ms":200}],"jobs":[{"id":"seed","ms":10,"fixture":"db"},{"id":"left","ms":400,"fixture":"db"},{"id":"lint","ms":200},{"id":"right","ms":400,"fixture":"db"}]},"matrix":{"include":[{"runner":"alpha","jobs":["seed","left","lint"]},{"runner":"lost","jobs":["right"]}]},"checkpoints":[{"runner":"alpha","online":true,"done":["seed"],"warm":["db"]},{"runner":"beta","online":true,"done":[]},{"runner":"lost","online":false,"done":[]}]};
   const recoveryDemo={"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170}]},"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api"]}]},"checkpoints":[{"runner":"linux-a","online":true,"done":["schema"],"warm":["db"]},{"runner":"linux-b","online":true,"done":["format"]},{"runner":"linux-c","online":false,"done":[]}]};
   const journalDemo={"run":"build-24","revision":"release-17","retrySafe":true,"suite":{"runners":["linux-a","linux-b","linux-c"],"fixtures":[{"id":"db","ms":600}],"jobs":[{"id":"schema","ms":120,"fixture":"db"},{"id":"orders","ms":350,"fixture":"db"},{"id":"api","ms":280,"fixture":"db"},{"id":"format","ms":60},{"id":"lint","ms":460},{"id":"unit","ms":170},{"id":"contract","ms":130,"fixture":"db"}]},"waves":[{"matrix":{"include":[{"runner":"linux-a","jobs":["schema","lint"]},{"runner":"linux-b","jobs":["format","unit"]},{"runner":"linux-c","jobs":["orders","api","contract"]}]},"online":["linux-a","linux-b"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]},{"matrix":{"include":[{"runner":"linux-a","jobs":["orders","contract"]},{"runner":"linux-b","jobs":["lint","format"]}]},"online":["linux-a"],"stopped":true,"retained":[{"runner":"linux-a","warm":["db"]}]}],"receipts":[{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"format","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-a","job":"schema","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-b","job":"lint","status":"cancelled"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-b","job":"unit","status":"passed"},{"run":"build-24","revision":"release-17","wave":1,"runner":"linux-c","job":"api","status":"passed"},{"run":"build-24","revision":"release-17","wave":2,"runner":"linux-a","job":"orders","status":"passed"}]};
   const queueDemo={"suite":{"runners":["east","west"],"fixtures":[{"id":"browser","ms":900}],"jobs":[{"id":"build","ms":1600},{"id":"checkout","ms":1000,"fixture":"browser","on":["east"]},{"id":"lint","ms":1600},{"id":"unit","ms":650},{"id":"docs","ms":1250,"on":["west"]}]},"matrix":{"include":[{"runner":"east","jobs":["build","checkout","lint","unit"]},{"runner":"west","jobs":["docs"]}]},"handoffMs":75,"actual":[{"id":"build","ms":4600},{"id":"checkout","ms":1000},{"id":"lint","ms":1600},{"id":"unit","ms":650},{"id":"docs","ms":1250}]};
@@ -71,12 +72,12 @@
         }
         if(data&&Object.hasOwn(data,'waves')){
           const f=input.value===pretty(journalDemo)?'journal.json':'receipts.json';
-          txt('command','node shardshift.js --journal '+f+' --json');
+          txt('command','node shardshift.js --journal '+f+(hold.checked?' --hold-setup':'')+' --json');
           return;
         }
         if(data&&Object.hasOwn(data,'checkpoints')){
-          const f=input.value===pretty(recoveryDemo)?'recovery.json':'checkpoint.json';
-          txt('command','node shardshift.js --resume '+f+' --json');
+          const f=input.value===pretty(recoveryDemo)?'recovery.json':input.value===pretty(restartDemo)?'restart.json':'checkpoint.json';
+          txt('command','node shardshift.js --resume '+f+(hold.checked?' --hold-setup':'')+' --json');
           return;
         }
       }catch{}
@@ -166,7 +167,15 @@
     if(x.recovery){
       byId('decision').hidden=false;
       txt('decision',x.recovery.confirmed.length+' checks confirmed. '+x.recovery.orphan+
-        ' displaced. Remaining setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.');
+        ' displaced. Remaining setup changes from '+ms(x.current.setupMs)+' to '+ms(x.setupMs)+'.'+
+        (limited?' Setup limit of '+ms(x.setupLimitMs)+' met.':x.setupDeltaMs>0?' Enable the limit to avoid extra setup.':''));
+      if(limited){
+        for(const key of ['baseline','planned']){
+          const entries=x.setupLedger[key].map(c=>c.runner+' / '+c.fixture+' ('+ms(c.ms)+')');
+          item(byId('why'),'p','New setups, '+key+': '+(entries.join(', ')||'none')+'.');
+        }
+        item(byId('why'),'p','Unused setup budget: '+ms(x.setupLedger.remainingMs)+'. Earlier setup is excluded.');
+      }
       item(byId('why'),'p','Offline runners: '+(x.recovery.lost.join(', ')||'none')+
         '. Confirmed jobs: '+(x.recovery.confirmed.join(', ')||'none')+'. The comparison keeps each surviving queue and rotates displaced jobs.');
       item(byId('why'),'p','Only use this plan after all old workers have stopped. Confirm the remaining jobs can be retried and the listed warm environments still exist.');
@@ -182,6 +191,14 @@
       const setup=s.steps.filter(step=>step.kind==='setup');
       return [s.runner,[s.jobs.join(' → ')||'Idle',setup.length?'Prepare '+setup.map(v=>v.id).join(', '):''],ms(s.finishMs)];
     }));
+    if(limited&&x.recovery){
+      const other=Object.hasOwn(source,'waves')?ShardShift.journal(source):ShardShift.resume(source);
+      table('Recovery options',['Plan','Finish','New setup'],[
+        ['Repair queues',ms(x.baselineMs),ms(x.current.setupMs)],
+        ['Within budget',ms(x.finishMs),ms(x.setupMs)],
+        ['No limit',ms(other.finishMs),ms(other.setupMs)]
+      ],true);
+    }
     item(byId('why'),'p','Job time totals '+ms(x.workMs)+', plus '+ms(x.setupMs)+' in one-time setups across the runners. No jobs are skipped.');
     item(byId('why'),'p',b.kind==='capacity'?
       'At least '+ms(b.load)+' of work is restricted to '+b.runners.join(', ')+'. Dividing by '+b.runners.length+' gives a lower bound of '+ms(b.ms)+'.':
@@ -349,7 +366,6 @@
       source=JSON.parse(input.value);
       if(mode==='schedule'){
         if(matrix.length>100000)throw Error('Use at most 100,000 characters for a matrix.');
-        if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
         const review=hold.checked?ShardShift.auditWithinSetup:ShardShift.audit;
         if(source&&Object.hasOwn(source,'actual')){
           if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit. The replay has its own matrix.');
@@ -358,9 +374,14 @@
           if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit. The stress file includes its own matrix.');
           result=ShardShift.stress(source);
         }else if(source&&(Object.hasOwn(source,'checkpoints')||Object.hasOwn(source,'waves'))){
-          if(matrix||hold.checked)throw Error('Clear the separate matrix and setup limit before resuming.');
-          result=Object.hasOwn(source,'waves')?ShardShift.journal(source):ShardShift.resume(source);
-        }else result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
+          if(matrix)throw Error('Clear the separate matrix before resuming.');
+          const journal=Object.hasOwn(source,'waves');
+          if(hold.checked)result=journal?ShardShift.journalWithinSetup(source):ShardShift.resumeWithinSetup(source);
+          else result=journal?ShardShift.journal(source):ShardShift.resume(source);
+        }else{
+          if(hold.checked&&!matrix)throw Error('Supply the current matrix or turn off the setup limit.');
+          result=matrix?review(source,JSON.parse(matrix)):ShardShift.schedule(source);
+        }
         scheduleView();
       }
       else{result=source && (Object.hasOwn(source,'results')||Object.hasOwn(source,'runs'))?recordedPlan(source):plan(source);triageView();}
@@ -404,6 +425,9 @@
   };
   byId('load-journal').onclick=()=>{
     input.value=pretty(journalDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();
+  };
+  byId('load-restart').onclick=()=>{
+    input.value=pretty(restartDemo);matrixInput.value='';hold.checked=true;byId('audit-section').open=true;render();
   };
   byId('load-recovery').onclick=()=>{
     input.value=pretty(recoveryDemo);matrixInput.value='';hold.checked=false;byId('audit-section').open=false;render();

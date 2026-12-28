@@ -1,0 +1,76 @@
+{
+  "suite": {
+    "runners": [
+      "alpha",
+      "beta",
+      "lost"
+    ],
+    "fixtures": [
+      {
+        "id": "db",
+        "ms": 200
+      }
+    ],
+    "jobs": [
+      {
+        "id": "seed",
+        "ms": 10,
+        "fixture": "db"
+      },
+      {
+        "id": "left",
+        "ms": 400,
+        "fixture": "db"
+      },
+      {
+        "id": "lint",
+        "ms": 200
+      },
+      {
+        "id": "right",
+        "ms": 400,
+        "fixture": "db"
+      }
+    ]
+  },
+  "matrix": {
+    "include": [
+      {
+        "runner": "alpha",
+        "jobs": [
+          "seed",
+          "left",
+          "lint"
+        ]
+      },
+      {
+        "runner": "lost",
+        "jobs": [
+          "right"
+        ]
+      }
+    ]
+  },
+  "checkpoints": [
+    {
+      "runner": "alpha",
+      "online": true,
+      "done": [
+        "seed"
+      ],
+      "warm": [
+        "db"
+      ]
+    },
+    {
+      "runner": "beta",
+      "online": true,
+      "done": []
+    },
+    {
+      "runner": "lost",
+      "online": false,
+      "done": []
+    }
+  ]
+}

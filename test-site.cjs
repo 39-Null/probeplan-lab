@@ -295,6 +295,30 @@ async function main(){
   // including export, reset, edits, linked tabs and invalid drafts.
   const cap=$('hold-setup'), auditFile='--audit='+join(site,'policy-matrix.json');
   assert.equal(cap.getAttribute('type'),'checkbox');
+  $('load-restart').click();
+  assert.deepEqual(data(),JSON.parse(load('restart.json')));
+  assert.equal(cap.checked,true);
+  assert.equal($('metric').textContent,'800 ms');
+  assert.match($('decision').textContent,/limit of 0 ms met/);
+  assert.match($('table').textContent,/Recovery options.*600 ms/);
+  assert.match($('why').textContent,/New setups, planned: none/);
+  assert.equal($('command').textContent,'node shardshift.js --resume restart.json --hold-setup --json');
+  await save('shardshift',['--resume','--hold-setup']);
+  cap.checked=false;cap.fire('change');
+  assert.equal($('metric').textContent,'600 ms');
+  assert.match($('decision').textContent,/0 ms to 200 ms/);
+  assert.doesNotMatch($('table').textContent,/Recovery options/);
+  await save('shardshift',['--resume']);
+  const cold=data();cold.checkpoints[0].warm=[];
+  edit(JSON.stringify(cold));cap.checked=true;cap.fire('change');
+  assert.equal($('metric').textContent,'1,000 ms');
+  assert.match($('why').textContent,/New setups, planned: .*db .200 ms/);
+  await save('shardshift',['--resume','--hold-setup']);
+  $('load-journal').click();cap.checked=true;cap.fire('change');
+  assert.match($('command').textContent,/--journal journal.json --hold-setup/);
+  await save('shardshift',['--journal','--hold-setup']);
+  $('reset').click();
+
   $('load-policy').click();
   assert.equal(cap.checked,true);
   assert.deepEqual(data(),JSON.parse(load('policy-suite.json')));

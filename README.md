@@ -169,7 +169,7 @@ Four database checks each take 100 ms. Each runner needs 100 ms to install the d
 | Default audit | 400 ms | 200 ms | Split the database checks |
 | With `--hold-setup` | 500 ms | 100 ms | Move only lint |
 
-The flag requires `--audit`. It caps the sum of setup time across all runners at the setup cost calculated from the supplied matrix and manifest. A faster assignment that exceeds the limit is discarded, even when the search budget is zero. The original matrix is always feasible after a successful validation. Costs are estimates in milliseconds. CI billing units and resource contention are outside this model.
+Use this flag with an audit or when recovering a stopped build. In an audit, supply the current matrix. It caps the sum of setup time across all runners at the setup cost calculated from the supplied matrix and manifest. A faster assignment that exceeds the limit is discarded, even when the search budget is zero. The original matrix is always feasible after a successful validation. Costs are estimates in milliseconds. CI billing units and resource contention are outside this model.
 
 Use `auditWithinSetup(suite, matrix, budget)` from Node.js. Use `audit` to allow additional setup. With the limit enabled, `setupLimitMs` reports that limit and all proofs apply to schedules meeting it. Each search first minimizes the last finish time. After proving a minimum, it spends any remaining nodes trying to minimize setup at that finish. `primaryVisited` counts first-stage nodes. `visited` counts both stages together.
 
@@ -280,7 +280,33 @@ Try **Try a runner outage** in the [schedule demo](https://39-null.github.io/pro
 
 For each checkpoint, supply the runner ID, an explicit boolean `online`, and `done` as the exact ordered prefix of confirmed jobs. Include empty prefixes for idle runners. An online runner may declare retained fixtures in `warm`. Each must have been used by a completed job there. Omit this field if the environment was reset. An outage never transfers a warm fixture to another machine. The program checks consistency. Your build system must establish that the results and retained environments are genuine.
 
-Inspect the full output first. Time starts at the recovery barrier. It excludes elapsed time, downtime, lost partial work and the cost of collecting the checkpoint. The optimizer tries to reduce the remaining finish time, then remaining setup. The result covers every original job exactly once across the completed prefixes and the new matrix. If all jobs are confirmed, the action is `complete` and the matrix is empty. Skip dispatch in this case. If no survivor can run a remaining job, the CLI exits with status 2 and emits no matrix. The setup limit for a normal matrix audit does not apply during recovery.
+Inspect the full output first. Time starts at the recovery barrier. It excludes elapsed time, downtime, lost partial work and the cost of collecting the checkpoint. The optimizer tries to reduce the remaining finish time, then remaining setup. The result covers every original job exactly once across the completed prefixes and the new matrix. If all jobs are confirmed, the action is `complete` and the matrix is empty. Skip dispatch in this case. If no survivor can run a remaining job, the CLI exits with status 2 and emits no matrix. Recovery allows extra setup by default. Use `--hold-setup` to cap it.
+
+### Restart without adding setup
+
+Click **Recover within setup budget** in the [schedule demo](https://39-null.github.io/probeplan-lab/#schedule). A runner disappeared before starting the second database check. Alpha finished the seed job and still has the database. Beta can take lint without preparing anything. Compare three ways to finish [this checkpoint](restart.json).
+
+| Recovery plan | Predicted finish | New setup | Decision |
+| --- | ---: | ---: | --- |
+| Repair queues | 1,000 ms | 0 ms | Put the displaced check on alpha |
+| Keep setup within the baseline | 800 ms | 0 ms | Give beta just lint |
+| No limit | 600 ms | 200 ms | Prepare a second database |
+
+Toggle the limit to see the assignments. Clear `warm` on alpha and run again to model a restart that lost the database. The repaired queue now needs 200 ms of setup. The constrained plan finishes in 1,000 ms with one installation. Without a limit, two installations allow an 800 ms finish. These figures use illustrative job durations.
+
+```sh
+node shardshift.js --resume restart.json --hold-setup --json
+node shardshift.js --journal journal.json --hold-setup --json
+node shardshift.js --journal waves.json --receipts=receipts.ndjson --hold-setup --matrix
+node test-recovery-budget.cjs
+node test-restart-ci.cjs
+```
+
+From Node, use `resumeWithinSetup(checkpoint, budget)` or `journalWithinSetup(log, budget)`. The optional numeric argument limits search nodes. The setup limit comes from keeping the queues of online runners and rotating displaced jobs among eligible survivors. Each runner pays once for each fixture it needs to prepare, including fixtures it previously used but lost. The cap covers the remaining work at this checkpoint. Recompute it after the next outage. This is a sum of estimated durations across runners, independent of the elapsed build time and any monetary charges.
+
+Inspect `setupLedger.baseline` and `setupLedger.planned` to see each charge by runner and fixture. `remainingMs` is the unused allowance. Use the full JSON report to review these charges before sending the matrix. A zero search budget keeps a feasible plan. Read `optimal` and `setupOptimal` before assuming either objective has been proved.
+
+The independent oracle checks 328 small cases and enumerates 8,354 legal allocations across them. It compares both APIs at three search budgets. The integration test runs two three-wave scenarios with Node children that exit before starting assigned work. It exercises a preserved in-memory database and a process restart. Each scenario verifies five jobs finish once, and checks actual fixture creation against the plan. Retry only safe jobs after old workers stop. A missing receipt cannot prove a remote job had no side effects.
 
 Use `node resume-audit.cjs` for an independent check. The test enumerates 52,710 assignments for small examples and verifies both optimization objectives. It also rejects invalid histories and checks bounded searches. These are simulations. Actual job durations can change, and optimality applies only to the supplied costs. A longest-job-first queue is a useful alternative when setup is negligible.
 
