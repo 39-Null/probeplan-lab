@@ -240,6 +240,8 @@
     safePlan=null;fastPlan=null;log=[];diagnosis=null;
     txt('guard-fast','Prefer shorter clean runs');
     txt('guard-compare','');
+    byId('guard-skip').hidden=byId('rescue-help').hidden=true;
+    byId('guard-fast').hidden=false;
     byId('guard').hidden=true;byId('guard').open=false;
     byId('guard-state').replaceChildren();byId('guard-log').replaceChildren();
   }
@@ -260,18 +262,27 @@
     if(!possible.length){
       item(s,'strong','No recorded history fits, even allowing one error. Run the full suite.');
     }else{
-      item(s,'strong',next?'Next · '+next.probe+' ('+ms(next.ms)+')':'One matching signature');
+      item(s,'strong',next?'Next · '+next.probe+' ('+ms(next.ms)+')':
+        diagnosis.status==='ambiguous'?'Several histories still fit':'One matching signature');
       item(s,'p','Planned cost so far '+ms(elapsedMs)+'. At most '+ms(worstRemainingMs)+' more.');
       if(next)item(s,'p','After a pass, allow '+ms(next.afterPassMs)+' more. After a failure, allow '+ms(next.afterFailMs)+'.');
       for(const g of possible)item(s,'p',g.cases.join(' / ')+(g.conflictAt?' · conflicts with reading '+g.conflictAt:' · consistent so far'));
-      if(!next)item(s,'p','Verify on a clean build before releasing.');
+      if(diagnosis.unavailable?.length)item(s,'p','Unavailable · '+diagnosis.unavailable.join(', '));
+      if(diagnosis.status==='ambiguous'){
+        item(s,'p','No remaining check guarantees a split. Do not choose a single cause.');
+        for(const pair of diagnosis.unresolved.slice(0,6)){
+          item(s,'p',pair.cases.join(' / ')+(pair.restore?' · restore '+pair.restore:' · collect more history'));
+        }
+        if(diagnosis.unresolved.length>6)item(s,'p','Save session for the full list of pairs.');
+      }else if(!next)item(s,'p','Verify on a clean build before releasing.');
     }
-    for(const r of log)item(history,'li',r.probe+' · '+(r.outcome==='P'?'pass':'fail'));
-    for(const name of ['pass','fail'])byId('guard-'+name).disabled=!next;
+    for(const r of log)item(history,'li',r.probe+' · '+(r.outcome==='P'?'pass':r.outcome==='F'?'fail':'unavailable'));
+    for(const name of ['pass','fail','skip'])byId('guard-'+name).disabled=!next;
     byId('guard-undo').disabled=!log.length;
   }
   byId('guard-fast').onclick=()=>{
     if(!safePlan)return;
+    if(result.mode==='partial')return;
     fastPlan=fastPlan?null:oneErrorPlanner(source,{preferClean:true});
     showGuard();
   };
@@ -282,9 +293,9 @@
   };
   byId('guard-reset').onclick=()=>{log=[];showGuard();};
   byId('guard-undo').onclick=()=>{log.pop();showGuard();};
-  for(const [button,outcome] of [['pass','P'],['fail','F']]){
+  for(const [button,outcome] of [['pass','P'],['fail','F'],['skip','S']]){
     byId('guard-'+button).onclick=()=>{
-      if(!safePlan||!diagnosis.next)return;
+      if(!safePlan||!diagnosis.next||(outcome==='S' && result.mode!=='partial'))return;
       log.push({probe:diagnosis.next.probe,outcome});showGuard();
     };
   }
@@ -326,6 +337,12 @@
       for(const pair of x.unresolved.slice(0,8))item(byId('why'),'p',pair.join(' / '));
       txt('json-title','Evidence and compatible histories');
       txt('download-label','Plan, witnesses and matches');
+      if(x.signatures.length>=2&&x.signatures.length<=10){
+        safePlan=rescuePlanner(source);
+        byId('guard-fast').hidden=true;
+        byId('guard-skip').hidden=byId('rescue-help').hidden=byId('guard').hidden=false;
+        showGuard();
+      }else item(byId('why'),'p','One unreliable reading can be checked with 2–10 named histories.');
       return;
     }
     if(x.signatures.length<=10){

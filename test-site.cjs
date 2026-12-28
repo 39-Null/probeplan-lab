@@ -456,11 +456,33 @@ async function main(){
   assert.match($('command').textContent,/--collect/);
   pick('PF','match');
   assert.deepEqual(output().triage.cases,['missing']);
+  assert(!$('guard').hidden&&!$('guard-skip').hidden&&$('guard-fast').hidden);
+  assert.match($('guard-state').textContent,/26 ms/);
+  $('guard-copy').click();
+  assert.equal($('guard-log').children.length,2);
+  assert.match($('guard-state').textContent,/expired/);
+  $('guard-fail').click();$('guard-pass').click();
+  assert.match($('guard-state').textContent,/One matching signature/);
+  const rescue=cli('probeplan',data(),['--rescue=PFFP']);
+  assert.equal(rescue.possible[0].cases[0],'missing');
+  await guardedSave(rescue);
+  $('guard-reset').click();$('guard-skip').click();
+  assert.match($('guard-state').textContent,/replay/);
+  assert.match($('guard-state').textContent,/27 ms/);
+  $('guard-undo').click();
+  assert.match($('guard-state').textContent,/26 ms/);
+  for(const k of ['skip','skip','fail','fail'])$('guard-'+k).click();
+  const ambiguous=cli('probeplan',data(),['--rescue=SSFF']);
+  assert.equal(ambiguous.status,'ambiguous');
+  assert.match($('guard-state').textContent,/restore renew/);
+  assert($('guard-skip').disabled);
+  await guardedSave(ambiguous);
+
   await save('probeplan');
   $('clear').click();ready('triage');
   bad(JSON.stringify({...data(),results:[]}));
   $('load-partial').click();ready('triage');
-  assert($('tree').hidden&&$('guard').hidden);
+  assert($('tree').hidden&&!$('guard').hidden&&!$('guard-skip').hidden);
   assert.equal(output().evidence.missing,4);
   assert.match($('command').textContent,/--partial/);
   pick('F??','ambiguous');
@@ -477,6 +499,7 @@ async function main(){
   const mixed=data();mixed.probes[0].fails=[];bad(JSON.stringify(mixed));
   $('reset').click();ready('triage');
   assert.doesNotMatch($('command').textContent,/--partial/);
+  assert($('guard-skip').hidden&&!$('guard-fast').hidden);
 
   edit(JSON.stringify(hardHistory()));
   $('run').click();ready('triage');

@@ -77,6 +77,42 @@ async function main(){
       assert.deepEqual(res.triage.cases,[name]);
       assert.equal(res.costMs,plan.costMs);
     }
+    // Replay real captures after a single injected live error. This is
+    // separate from the original historical disagreement on availability.
+    const {rescuePlanner}=require('./probeplan.js');
+    const strategy=rescuePlanner(bundle);
+    let rescued=0,skippedProbe=0;
+    for(let id=0;id<8;id++){
+      const rows=bundle.runs.find(r=>r.label==='case'+id).report.rows;
+      const answers=new Map(rows.map(r=>[r.name,r.outcome==='pass'?'P':r.outcome==='fail'?'F':'S']));
+      for(const omitFirst of [false,true]){
+        const replay=flip=>{
+          const log=[];
+          let decision=strategy.step(log),k=0;
+          while(decision.next){
+            const probe=decision.next.probe;
+            assert.notEqual(probe,'dispatch > availability');
+            const halt=omitFirst&&log.length===0;
+            const expected=answers.get(probe);
+            assert(['P','F'].includes(expected));
+            const outcome=halt?'S':k++===flip?(expected==='P'?'F':'P'):expected;
+            log.push({probe,outcome});
+            decision=strategy.step(log);
+            assert(decision.possible.some(g=>g.cases[0]==='case'+id));
+            assert(log.length<=16);
+          }
+          assert.equal(decision.status,'identified');
+          assert.deepEqual(decision.possible[0].cases,['case'+id]);
+          if(flip>=0)assert.equal(decision.possible[0].conflictAt,flip+1+Number(omitFirst));
+          if(omitFirst)skippedProbe++;
+          rescued++;
+          return k;
+        };
+        const cleanLength=replay(-1);
+        for(let index=0;index<cleanLength;index++)replay(index);
+      }
+    }
+    assert(rescued>=64 && skippedProbe>=32);
     const copy=structuredClone(retryExample);
     for(const label of ['__proto__','constructor','hasOwnProperty']){
       const data=structuredClone(copy);
@@ -111,7 +147,7 @@ async function main(){
     const demo=recordedPlan(copy);
     assert.equal(demo.fullMs,27);assert.equal(demo.costMs,10);
     assert.deepEqual(matchPartial(demo,'PF').cases,['missing']);
-    console.log(JSON.stringify({reports:9,leafResults:90,realDispatchChecks:63,
+    console.log(JSON.stringify({rescued,skippedProbe,reports:9,leafResults:90,realDispatchChecks:63,
       pairsRetained:plan.distinctPairs,replayedCases:8,skips:plan.capture.skipped,
       conflicts:plan.capture.conflicts.length,invalidInputs:14,demo:{before:demo.fullMs,after:demo.costMs}}));
   }finally{

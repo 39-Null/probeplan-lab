@@ -11,6 +11,7 @@
  *   node probeplan.js --policy        # bounded worst-case decision tree
  *   node probeplan.js --budget=4       # feasible even at intermediate limits
  *   node probeplan.js --guard-fast   # minimum clean mean among minimax continuations
+ *   node probeplan.js --rescue    # partial rows, one error, unavailable tests
  *   node probeplan.js --self-test
  *   node probeplan.js --observe       # choose the next test
  *   node probeplan.js --observe=P??   # update with known outcomes
@@ -20,7 +21,7 @@
  *   {name:"slow",ms:120,fails:["bug B"]}]}
  * A case is a recorded root cause, a probe is one deterministic CI test.
  * Include a healthy case if detecting any failure is required. Omitted
- * cases pass. Unknown outcomes must be resolved before calling this tool.
+ * cases pass. For incomplete data use --partial or --rescue with explicit result rows.
  * ms is positive integer serial cost. Unchanged cost per test is assumed.
  * The initial suite is fixed in advance. Optional triage can stop early. It preserves every distinction the full suite
  * can make on the supplied cases. New failures may have other signatures.
@@ -688,6 +689,119 @@ function recordedPlan(data){
   return {...partialPlan(history),capture:audit};
 }
 
+// Triage a *partial* history even when one fresh result is unreliable.
+// A missing cell permits either outcome on every run. It can never be
+// counted as a contradiction, even when another observation disagrees.
+function rescuePlanner(data) {
+  const input=data&&Object.hasOwn(data,'runs') ? importRuns(data).history : data;
+  const {names,tests}=historicalRows(input);
+  const n=names.length;
+  requireInput(n>=2&&n<=10,'Rescue needs 2 to 10 named histories');
+  const probes=tests.map(({name,ms,index,outcomes})=>{
+    let pass=0,fail=0;
+    outcomes.forEach((out,i)=>{
+      if(out===true)fail|=1<<i;
+      if(out===false)pass|=1<<i;
+    });
+    return {probe:name,ms,index,pass,fail};
+  }).sort((a,b)=>a.ms-b.ms||a.index-b.index);
+  const byName=new Map(probes.map(t=>[t.probe,t]));
+  let version=null;
+  const memo=new Map();
+
+  // "intact" means no contradictory readings, "used" means exactly one.
+  // For a known opposite answer, demote intact histories and discard used
+  // ones. A split with known P and F drives down 2*intact + used on either
+  // branch. Any other test has a possible branch with no progress at all.
+  function solve(intact,used,blocked) {
+    const key=(intact<<n)|used;
+    if(memo.has(key))return memo.get(key);
+    const live=intact|used;
+    let best=null;
+    for(const t of probes){
+      if(best && t.ms>=best.cost)break;
+      if(!(live&t.pass)||!(live&t.fail)||blocked.has(t.probe))continue;
+      const child=opposite=>solve(intact&~opposite,
+        (used&~opposite)|(intact&opposite),blocked).cost;
+      const p=child(t.fail);
+      if(best && t.ms+p>=best.cost)continue;
+      const f=child(t.pass);
+      const cost=t.ms+Math.max(p,f);
+      if(!best||cost<best.cost)best={cost,next:{
+        probe:t.probe,ms:t.ms,afterPassMs:p,afterFailMs:f
+      }};
+    }
+    // No surviving pair has a confirmed opposite reading on an available
+    // probe. They may still have *different* signatures with missing cells.
+    const result=best||{cost:0,next:null};
+    memo.set(key,result);
+    return result;
+  }
+
+  function step(readings=[]) {
+    requireInput(Array.isArray(readings)&&readings.length<=256,'Use up to 256 readings');
+    let intact=(1<<n)-1,used=0,elapsedMs=0;
+    const blocked=new Set(),conflicts=Array(n).fill(null);
+    for(let k=0;k<readings.length;k++){
+      const r=readings[k],t=byName.get(r?.probe);
+      requireInput(t&&!Array.isArray(r)&&Object.hasOwn(r,'probe')&&Object.hasOwn(r,'outcome')&&
+        Object.keys(r).length===2&&['P','F','S'].includes(r.outcome),
+        'Reading '+(k+1)+' needs a known probe and outcome P, F or S');
+      requireInput(!blocked.has(t.probe),'Cannot reuse an unavailable probe');
+      if(r.outcome==='S'){blocked.add(t.probe);continue;}
+      const opposite=r.outcome==='P'?t.fail:t.pass;
+      for(let i=0;i<n;i++)if(intact&opposite&(1<<i))conflicts[i]=k+1;
+      used=(used&~opposite)|(intact&opposite);
+      intact&=~opposite;
+      elapsedMs+=t.ms;
+    }
+    // A different set of available tests changes both the optimal cost
+    // and the terminal condition. Never reuse cached choices across sets.
+    const current=JSON.stringify([...blocked].sort());
+    if(current!==version){version=current;memo.clear();}
+    const {next,cost}=solve(intact,used,blocked);
+    const possible=[],unresolved=[];
+    for(let i=0;i<n;i++){
+      const bit=1<<i;
+      if(!((intact|used)&bit))continue;
+      possible.push({cases:[names[i]],conflictAt:conflicts[i]});
+      if(next)continue;
+      for(let j=0;j<i;j++){
+        const other=1<<j;
+        if(!((intact|used)&other))continue;
+        // Name the least expensive missing resource that would restore
+        // a known distinction, or say explicitly that the logs lack one.
+        const test=probes.find(t=>((bit&t.pass)&&(other&t.fail))||((other&t.pass)&&(bit&t.fail)));
+        if(test&&!blocked.has(test.probe))throw Error('Unexamined separating check');
+        unresolved.push({cases:[names[j],names[i]],restore:test?.probe??null});
+      }
+    }
+    return {status:next?'test':!possible.length?'inconsistent':possible.length===1?'identified':'ambiguous',
+      possible,unresolved,unavailable:[...blocked],elapsedMs,worstRemainingMs:possible.length?cost:null,
+      next:next?{...next}:null};
+  }
+  function follow(path='') {
+    requireInput(typeof path==='string'&&path.length<=139&&!/[^PFS]/.test(path),'Use a sequence of P, F and S');
+    const readings=[];
+    let answer=step();
+    for(const outcome of path){
+      requireInput(answer.next,'Readings after rescue stopped');
+      readings.push({probe:answer.next.probe,outcome});
+      answer=step(readings);
+    }
+    return {readings,...answer};
+  }
+  return {step,follow};
+}
+
+// A saved diagnosis is display data, never evidence. Recompute from the
+// source and the named log before giving the next instruction.
+function replayRescue(session) {
+  requireInput(session&&Array.isArray(session.readings)&&session.history,'Expected a saved rescue session');
+  const result=rescuePlanner(session.history).step(session.readings);
+  return {readings:session.readings,...result};
+}
+
 function collectFiles(paths){
   requireInput(paths.length>=2 && paths.length<=80,'Use --collect case=file.json case=file.json ...');
   const fs=require('node:fs');
@@ -741,6 +855,8 @@ function main(args) {
       '  node probeplan.js --collect clean=clean.json broken=fault.json > history.json\n'+
       'Use a label twice to combine repeat runs. Disagreements for a check stay unknown.\n'+
       'For recorded results use --partial[=PF?...] alone for a JSON plan. Skips and missing cells stay unknown.\n'+
+      'Use --rescue[=PFS...] to protect partial histories against one bad reading. S marks a check unavailable.\n'+
+      'Use session.json --replay-rescue to recompute a saved rescue session from its named log.\n'+
       'Use --guard or --guard=PF... to tolerate one incorrect reading (up to 10 histories).\n'+
       'Use --guard-fast[=PF...] to prefer shorter clean runs at the same worst-case limit.\n'+
       'Keep the same mode when replaying outcomes. Named logs may be reused in either mode.\n'+
@@ -750,6 +866,16 @@ function main(args) {
     return;
   }
   if(args.length===1&&args[0]==='--self-test'){console.log(selfTest());return;}
+  const rescue=args.filter(x=>/^--rescue(?:=|$)|^--replay-rescue$/.test(x));
+  if(rescue.length){
+    const mode=rescue[0], files=args.filter(x=>x!==mode);
+    const replay=mode==='--replay-rescue';
+    requireInput(rescue.length===1 && files.length<=1 && !files[0]?.startsWith('--') && (!replay||files.length),
+      'Use [history.json|-] with --rescue[=PFS...] or session.json with --replay-rescue');
+    const input=files.length?JSON.parse(require('node:fs').readFileSync(files[0]==='-'?0:files[0],'utf8').replace(/^\uFEFF/,'')):retryExample;
+    const answer=replay?replayRescue(input):rescuePlanner(input).follow(mode==='--rescue'?'':mode.slice(9));
+    console.log(JSON.stringify(answer,null,2));return;
+  }
   const partialFlag=args.filter(x=>/^--partial(?:=|$)/.test(x));
   if(partialFlag.length){
     const paths=args.filter(x=>x!==partialFlag[0]);
@@ -791,7 +917,7 @@ function main(args) {
   const text=format(answer)+(answer.triage?'\n\n'+guidance(answer.triage):'');
   console.log(args.includes('--json')?JSON.stringify(answer,null,2):text);
 }
-if(typeof module!=='undefined') module.exports=Object.assign(nodeReport,{nodeReport,importRuns,recordedPlan,retryExample,partialPlan,matchPartial,certifyPartial,partialExample,oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest});
+if(typeof module!=='undefined') module.exports=Object.assign(nodeReport,{nodeReport,importRuns,rescuePlanner,replayRescue,recordedPlan,retryExample,partialPlan,matchPartial,certifyPartial,partialExample,oneErrorPlanner,plan,certify,format,sample,advise,triage,policy,auditPolicy,selfTest});
 if(typeof document==='undefined'&&(typeof require==='undefined'||typeof module==='undefined'||require.main===module)){
   try {main(typeof process==='undefined'?[]:process.argv.slice(2));}
   catch(err){console.error('ProbePlan: '+err.message); if(typeof process!=='undefined') process.exitCode=2;}

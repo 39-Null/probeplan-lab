@@ -73,11 +73,13 @@
 <button type="button" id="guard-fast">Prefer shorter clean runs</button>
 </div>
 <p id="guard-help">This session is separate. Copying replaces its history with a snapshot of the marked results above.</p>
+<p id="rescue-help" hidden>Skipped checks and conflicting history allow both answers. Unavailable removes a check without counting a reading. Time bounds assume the remaining checks can run. Use Undo if a check becomes available again.</p>
 <p id="guard-compare"></p>
 <div id="guard-state" role="status"></div>
 <div class="actions">
 <button type="button" id="guard-pass">Pass</button>
 <button type="button" id="guard-fail">Fail</button>
+<button type="button" id="guard-skip" hidden>Unavailable</button>
 <button type="button" id="guard-undo">Undo</button>
 <button type="button" id="guard-save">Save session</button>
 </div>

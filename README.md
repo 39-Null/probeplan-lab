@@ -312,6 +312,32 @@ Use `node resume-audit.cjs` for an independent check. The test enumerates 52,710
 
 ## ProbePlan
 
+### Check a partial history after a bad reading
+
+A failed test can be a new symptom or just one bad retry. The fixed checklist above assumes today's readings are accurate. When one of them may be wrong, use **Check for one unreliable reading**. It works with incomplete records and repeated Node reports. It may ask for the same check again. Keep the build unchanged and reset the environment before each run.
+
+1. In **Triage**, choose **Try repeated Node.js runs**. Mark **renew** as Pass and **open** as Fail. The ordinary checklist points to **missing**.
+2. Expand **Check for one unreliable reading** and use **Copy results from above**. All three histories still fit if one answer was wrong. Fail **open** again, then pass **renew**. Only **missing** now fits. Save the session to pass the recorded evidence to the next shift.
+3. Start fresh. Mark **renew** unavailable. The planner switches to **replay**, even though that check was outside the fixed checklist. Mark it unavailable too. After two failures of **open**, both **expired** and **missing** remain possible. Restore **renew** to separate them, or investigate manually. A missing measurement never rules out a history.
+
+~~~sh
+node probeplan.js --rescue
+node probeplan.js --rescue=PFFP
+node probeplan.js --rescue=SSFF
+node probeplan.js history.json --rescue
+node probeplan.js guard-session.json --replay-rescue
+~~~
+
+Give answers in the order requested. P and F are completed runs. S makes the suggested check unavailable for the rest of this session and spends no modeled time. The CLI can replay the browser's saved rescue session by name even when answers came from the fixed checklist. It recalculates the result from the input and readings, ignoring the previous diagnosis. Keep session files private if test names could identify a customer.
+
+**Guarantee and limits.** Use 2–10 named histories, up to 120 probes and at most one incorrect live reading. Unknown historical outcomes allow either answer every time. The planner keeps all histories consistent with the evidence and the one-error limit. It minimizes the worst remaining *serial* cost until no two surviving cases have a known opposite outcome on an available test. It recomputes that bound after a test becomes unavailable. The displayed bound assumes no further outages. If several histories remain, the report lists each unresolved pair and the cheapest unavailable test that could separate it. A null value means there is no confirmed distinction even with all checks restored. New incidents, multiple errors and persistent environmental changes can give a misleading result. Do a full regression before releasing.
+
+The solver tracks histories with zero or one disagreement. A known contradiction moves a history to the next group or removes it. Tests without both a known pass and a known fail have an answer that guarantees no progress. For each remaining test the solver considers both outcomes, adds its cost to the more expensive continuation and selects the lowest bound. Repeated states share a cached result until availability changes.
+
+**Reproduce the comparison.** Run `node test-rescue.cjs`. An independent row-based search checks the minimax cost on 1,602 constructed tables, including all three-row, two-check partial histories under two cost schedules. The comparison also enumerates the cheapest fixed plan that gives every distinguishable pair three opposing observations. Two opposing readings can still leave both cases plausible after one error. The adaptive plan reduces the bound on 283 tables and ties on 1,319, including 450 where neither approach can separate any pair. The sum of modeled costs is 29,139 versus 35,804 ms. These generated costs do not forecast CI runtime.
+
+For the integration test, run `node test-node-capture.cjs` with Node 24. It records nine real test runs over eight deliberately different scheduler configurations. For each configuration it replays a clean path and injects a single wrong outcome at every position along that path. It repeats the exercise with the first suggested test disabled. The selected tests and path lengths can vary with observed durations.
+
 ### Capture a failing Node test run
 
 When a retry passes, keeping only the last CI run can hide a real difference between two incidents. ProbePlan can read the test runner's ordered events directly. It stores the measured duration, outcome and nested name of each leaf check. A disagreement in repeat runs stays visible in the result and cannot count as a difference between cases.
